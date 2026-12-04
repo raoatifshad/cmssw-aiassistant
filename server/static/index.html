@@ -162,7 +162,7 @@
     async function restoreHistory() {
       if (!sessionId) return;
       try {
-        const response = await fetch(`/api/chat/${encodeURIComponent(sessionId)}/history`);
+        const response = await fetch(`api/chat/${encodeURIComponent(sessionId)}/history`);
         if (!response.ok) return;
         const data = await response.json();
         for (const turn of data.turns || []) {
@@ -189,7 +189,7 @@
         true,
       );
       try {
-        const response = await fetch("/api/chat", {
+        const response = await fetch("api/chat", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ question: text, session_id: sessionId }),
@@ -217,7 +217,7 @@
     });
 
     reset.addEventListener("click", async () => {
-      if (sessionId) await fetch(`/api/chat/${sessionId}`, { method: "DELETE" });
+      if (sessionId) await fetch(`api/chat/${sessionId}`, { method: "DELETE" });
       sessionId = null;
       sessionStorage.removeItem("cmssdt-session");
       messages.replaceChildren();
