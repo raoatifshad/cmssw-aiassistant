@@ -5,6 +5,7 @@ import gzip
 import importlib.util
 import json
 import os
+import signal
 import tempfile
 import unittest
 from pathlib import Path
@@ -251,6 +252,18 @@ class StaleGitLockTests(unittest.TestCase):
              patch.object(worker.subprocess, "run"):
             worker.git_update(self.repo, "url")
         self.assertEqual(calls[:2], ["lock", "fetch"])
+
+
+class StopTests(unittest.TestCase):
+    def test_sigterm_stops_the_worker_cleanly(self):
+        # podman stop: the worker must exit at once with code 0, not wait to be killed
+        self.addCleanup(signal.signal, signal.SIGTERM, signal.getsignal(signal.SIGTERM))
+        with patch.object(worker, "due_jobs", return_value=[]), patch.object(worker, "load_state", return_value={}), \
+                patch.object(worker, "log"), \
+                patch.object(worker.time, "sleep", side_effect=lambda _: os.kill(os.getpid(), signal.SIGTERM)):
+            with self.assertRaises(SystemExit) as stop:
+                worker.main(["worker.py"])
+        self.assertEqual(stop.exception.code, 0)
 
 
 if __name__ == "__main__":
