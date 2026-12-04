@@ -73,7 +73,7 @@
       <div class="who">
         <span id="whoami">checking access&hellip;</span>
         <button class="btn" id="refresh">Refresh</button>
-        <a class="btn" href="/shift/logout">Sign out</a>
+        <a class="btn" href="shift/logout">Sign out</a>
       </div>
     </header>
 
@@ -146,8 +146,8 @@
     }
 
     async function requireAuth() {
-      const res = await fetch("/api/shift-whoami");
-      if (res.status === 401) { window.location.href = "/shift/login"; return null; }
+      const res = await fetch("api/shift-whoami");
+      if (res.status === 401) { window.location.href = "shift/login"; return null; }
       if (res.status === 403) {
         document.getElementById("content").innerHTML =
           '<div class="error-box">This CERN account is not on the shifter allowlist. Ask whoever maintains ' +
@@ -165,7 +165,7 @@
       const listEl = document.getElementById("alerts-list");
       statusEl.textContent = "Loading…";
       try {
-        const res = await fetch("/api/alerts/status");
+        const res = await fetch("api/alerts/status");
         if (!res.ok) throw new Error("HTTP " + res.status);
         const data = await res.json();
         statusEl.textContent = data.fired + " rule(s) currently triggered.";
@@ -186,7 +186,7 @@
       const digestEl = document.getElementById("digest");
       statusEl.textContent = "Loading…";
       try {
-        const res = await fetch("/api/shift-summary");
+        const res = await fetch("api/shift-summary");
         if (!res.ok) throw new Error("HTTP " + res.status);
         const data = await res.json();
         statusEl.textContent = "Served from the cached digest when the scheduled job has already run for this build pair, otherwise generated live.";
