@@ -35,6 +35,7 @@ from __future__ import annotations
 import datetime as dt
 import json
 import os
+import signal
 import subprocess
 import sys
 import time
@@ -318,11 +319,18 @@ def run_job(name: str, state: dict) -> bool:
     return ok
 
 
+def _stop(signum, frame) -> None:
+    log("worker stopped (SIGTERM)")
+    sys.exit(0)   # a job cut short is not marked done, so it runs again next time
+
+
 def main(argv: list[str]) -> int:
     if len(argv) == 3 and argv[1] == "--once":
         return 0 if run_job(argv[2], load_state()) else 1
     log(f"worker started: cmsrepo {len(CMSREPO_AT)} times a day, refresh {REFRESH_STEPS} at {REFRESH_AT}, "
         f"test logs every {TESTLOGS_EVERY}")
+    # podman stop sends SIGTERM; as PID 1 Python ignores it unless handled
+    signal.signal(signal.SIGTERM, _stop)
     while True:
         state = load_state()
         for name in due_jobs(state, dt.datetime.now()):
