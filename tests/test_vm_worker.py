@@ -54,6 +54,28 @@ class ScheduleTests(unittest.TestCase):
         self.assertEqual(worker.due_jobs(state, AT("2026-11-16T15:10:00")), ["testlogs"])
 
 
+class WarmupTests(unittest.TestCase):
+    """The page cache is warmed once when the worker starts, before the imports."""
+
+    def test_warmup_runs_the_read_only_script(self):
+        with patch.object(worker, "run") as run:
+            self.assertEqual(worker.job_warmup(), "page cache warmed")
+        self.assertEqual(run.call_args.args[0][1:], ["ingestion/warm_page_cache.py"])
+
+    def test_warmup_is_never_a_scheduled_job(self):
+        self.assertNotIn("warmup", worker.due_jobs({}, AT("2026-11-16T15:00:00")))
+
+    def test_start_warms_first_then_runs_the_due_jobs(self):
+        ran = []
+        with patch.object(worker, "run_job", side_effect=lambda name, state: ran.append(name)), \
+             patch.object(worker, "load_state", return_value={}), patch.object(worker, "log"), \
+             patch.object(worker.signal, "signal"), patch.object(worker.time, "sleep", side_effect=StopIteration):
+            with self.assertRaises(StopIteration):
+                worker.main(["worker.py"])
+        self.assertEqual(ran[0], "warmup")
+        self.assertIn("testlogs", ran[1:])
+
+
 class HourlyCmsrepoTests(unittest.TestCase):
     """cmsrepo every hour at :30 (the IB page's data is pushed about hourly); exceptions and docs
     stay at 00:30 and 12:30."""
@@ -259,7 +281,7 @@ class StopTests(unittest.TestCase):
         # podman stop: the worker must exit at once with code 0, not wait to be killed
         self.addCleanup(signal.signal, signal.SIGTERM, signal.getsignal(signal.SIGTERM))
         with patch.object(worker, "due_jobs", return_value=[]), patch.object(worker, "load_state", return_value={}), \
-                patch.object(worker, "log"), \
+                patch.object(worker, "log"), patch.object(worker, "run_job"), \
                 patch.object(worker.time, "sleep", side_effect=lambda _: os.kill(os.getpid(), signal.SIGTERM)):
             with self.assertRaises(SystemExit) as stop:
                 worker.main(["worker.py"])

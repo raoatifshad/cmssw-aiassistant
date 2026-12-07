@@ -9,6 +9,8 @@
   00:30 and 12:30   exceptions cms-bot's es-cmssw-exceptions.py (through the cmssdt proxy,
                                no password) -> build_graph.py --es-exceptions-json
                     docs       git update of cmssdt-wiki -> ingest_shifter_docs.py --reconcile
+  at start          warmup     reads the RelVals, unit tests and test-log problems once, so
+                               the first wide question after a restart is not read from disk
 
 Rules: cmsrepo is imported WITHOUT --reconcile (keep >= 90 days;
 cms-sw.github.io drops IBs after ~2 weeks), a failed step is recorded and the next one still
@@ -275,7 +277,13 @@ def job_testlogs(state: dict) -> str:
     return result
 
 
-REFRESH_JOBS = {"cmsrepo": job_cmsrepo, "exceptions": job_exceptions, "docs": job_docs}
+def job_warmup() -> str:
+    run([PY, "ingestion/warm_page_cache.py"], timeout_s=30 * 60)
+    return "page cache warmed"
+
+
+# warmup is not a refresh step: main() runs it once at start, `--once warmup` by hand
+REFRESH_JOBS = {"cmsrepo": job_cmsrepo, "exceptions": job_exceptions, "docs": job_docs, "warmup": job_warmup}
 
 
 # ---------------------------------------------------------------- schedule
@@ -331,6 +339,8 @@ def main(argv: list[str]) -> int:
         f"test logs every {TESTLOGS_EVERY}")
     # podman stop sends SIGTERM; as PID 1 Python ignores it unless handled
     signal.signal(signal.SIGTERM, _stop)
+    # before the imports: the chat is used at once, the imports can wait a few minutes
+    run_job("warmup", load_state())
     while True:
         state = load_state()
         for name in due_jobs(state, dt.datetime.now()):
