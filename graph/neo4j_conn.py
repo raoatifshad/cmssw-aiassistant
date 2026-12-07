@@ -65,6 +65,10 @@ def setup_schema(driver):
         "CREATE CONSTRAINT IF NOT EXISTS FOR (n:LogProblem) REQUIRE n.key IS UNIQUE",
         "CREATE CONSTRAINT IF NOT EXISTS FOR (n:ProblemSignature) REQUIRE n.signature_id IS UNIQUE",
         "CREATE CONSTRAINT IF NOT EXISTS FOR (n:ProblemFirstSeen) REQUIRE n.key IS UNIQUE",
+        # IB page facts (build_graph.ingest_ib_pages)
+        "CREATE CONSTRAINT IF NOT EXISTS FOR (n:IBSummary) REQUIRE n.tag IS UNIQUE",
+        "CREATE CONSTRAINT IF NOT EXISTS FOR (n:ExtraTestRun) REQUIRE n.key IS UNIQUE",
+        "CREATE CONSTRAINT IF NOT EXISTS FOR (n:ReleaseQueue) REQUIRE n.name IS UNIQUE",
         "CREATE INDEX IF NOT EXISTS FOR (n:IB) ON (n.tag)",
         "CREATE INDEX IF NOT EXISTS FOR (n:IB) ON (n.release)",
         "CREATE INDEX IF NOT EXISTS FOR (n:IB) ON (n.parent_tag)",

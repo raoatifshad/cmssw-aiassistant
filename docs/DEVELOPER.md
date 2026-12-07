@@ -12,9 +12,9 @@ database, no imports) but exposes the same API shape (`POST /api/chat`,
 env var (`VITE_CHAT_API_BASE`).
 
 Where it runs: the production VM `cmssdt-chatbot.cern.ch` (Neo4j + API + worker
-containers, `deploy/vm/`, runbook in `deploy/vm/README.md`); a new Puppet-managed VM
-`cmschatbot-01.cern.ch` is being set up (hostgroup `vocmssdt/sdt/cms_chatbot` in
-`ai/it-puppet-hostgroup-vocmssdt`, class `code/manifests/sdt/cms_chatbot.pp`).
+containers, `deploy/vm/`, runbook in `deploy/vm/README.md`); the Puppet-managed VM
+`cmschatbot-02.cern.ch` (hostgroup `vocmssdt/sdt/cms_chatbot` in `ai/it-puppet-hostgroup-vocmssdt`,
+class `code/manifests/sdt/cms_chatbot.pp`), which users reach at https://cmssdt.cern.ch/cmsbot/.
 
 Branches: `master` is what production runs; `dev` holds fixes under test and is
 merged into `master` after review; `tester` (separate history) holds the tools of
@@ -94,6 +94,15 @@ venv/bin/python scripts/question_bank.py --check-facts
 # chat finds pasted stored problems (FAIL = exit 1); freshness, noisy "new",
 # fragmented signatures, junk categories (WARN); plus what a shifter sees.
 venv/bin/python scripts/validate_test_log_data.py --base-url http://localhost:8002 --username testshifter
+
+# does the chatbot say what the IB dashboard says? Our numbers (computed from our own data with the
+# dashboard's rules: RelVal failed = not-known failures + DAS errors, unit = failing tests) and the
+# imported dashboard facts (production arch, full/patch, still running) against the dashboard's own
+# files, per IB architecture. Exit 1 on any difference. The dashboard files are only the check.
+PYTHONPATH=ingestion NEO4J_URI=bolt://localhost:7688 venv/bin/python scripts/check_ib_parity.py --cmsrepo cmsrepo [--days 3]
+# what could the chatbot know but doesn't: dashboard fields with data that nobody imports, and
+# database properties the AI's map (GRAPH_SCHEMA) doesn't explain. Exit 1 if either list is not empty.
+NEO4J_URI=bolt://localhost:7688 venv/bin/python scripts/check_schema_coverage.py --cmsrepo cmsrepo
 
 # production VM (details + cheat sheet: deploy/vm/README.md). Login: see that README.
 # update the code there (in deploy/vm): always --no-deps, otherwise podman-compose also

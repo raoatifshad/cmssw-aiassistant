@@ -51,7 +51,7 @@ from server.sample_questions import help_markdown as sample_help_markdown, next_
 from server.pr_cause import cause_answer as pr_cause_answer, cause_hint as pr_cause_hint, files_answer as pr_cause_files_answer  # noqa: E402
 from server.question_catalog import KNOWN_QUESTIONS  # noqa: E402
 from server import test_log_ingest  # noqa: E402
-from graph.analytics import _github_data_reach, neighbour_build, newest_complete_primary, partial_builds, pr_files, pr_origin, relval_counts  # noqa: E402
+from graph.analytics import _github_data_reach, default_ib, neighbour_build, newest_complete_primary, partial_builds, pr_files, pr_origin, relval_counts  # noqa: E402
 from server.agent import (  # noqa: E402
     parse_json_reply,
     judge_answer_fit,
@@ -1319,7 +1319,7 @@ def _relval_scope_records(tag: str, include_sub_ibs: bool) -> list[dict]:
                      THEN coalesce(relval.errors, 0) ELSE 0 END) AS known_error_errors
         WHERE relval_total > 0
         RETURN ib.tag AS tag, ib.arch AS arch, ib.variant AS variant,
-            coalesce(ib.is_relval_default, false) AS is_relval_default,
+            coalesce(ib.is_prod_arch, false) AS is_relval_default,  // the production architecture (is_relval_default only means "has results")
             // failed_relvals + passed_relvals + known_error_relvals + das_error_relvals ==
             // relval_total, always (DAS_ERROR: input files not found, nothing ran) -
             // known_error workflows are split out into their own bucket (they genuinely
@@ -1328,7 +1328,8 @@ def _relval_scope_records(tag: str, include_sub_ibs: bool) -> list[dict]:
             // either failed_relvals (would overcount real problems) or passed_relvals
             // (would misreport a real failure as a pass).
             relval_total, failed_relvals, passed_relvals, known_error_relvals, das_error_relvals,
-            error_count, failed_errors, passed_errors, known_error_errors
+            error_count, failed_errors, passed_errors, known_error_errors,
+            ib.relvals_done AS relvals_done
         ORDER BY tag, arch
     """
     driver = get_driver()
@@ -1508,6 +1509,134 @@ def _relval_known_error_lines(labelled_records: list[tuple[str, dict]], per_mess
     return ["", "Known errors (red on the dashboard, but excluded from the failing count):", *lines]
 
 
+def _relvals_running_lines(records: list[dict]) -> list[str]:
+    """The dashboard's '*': RelVals still running there, so a count is only "so far" (IB.relvals_done=false)."""
+    running = [f"`{r['tag']}` on `{r['arch']}`" for r in records if r.get("relvals_done") is False]
+    if not running:
+        return []
+    return ["", "⏳ Still running (shown with * on the IB dashboard), so these are failures so far: " + ", ".join(running) + "."]
+
+
+# The IB dashboard's rows that only the IB page facts hold (build_graph.ingest_ib_pages), answered in one place.
+# (pattern, label, where, property): where 'ib' = IBSummary, 'arch' = per IB architecture, 'gpu'/'kind'/'externals' = own lookups
+_DASHBOARD_ROWS = (
+    (r"\bhlt[\s-]*p2[\s-]*timing\b|\bphase[\s-]*2\s+hlt\s+timing\b", "HLT Phase-2 timing", "ib", "hlt_p2_timing"),
+    (r"\bhlt\s+(?:tests?|results?)\b", "HLT tests", "ib", "hlt_tests"),
+    (r"\bcrab\b", "Crab tests", "ib", "crab_tests"),
+    (r"\bstatic[\s-]*checks?\b", "Static checks", "ib", "static_checks"),
+    (r"\bclang[\s-]*(?:static[\s-]*)?analy[sz]er\b|\bstatic\s+analy[sz]er\b", "Clang analyzer", "ib", "clang_analyzer"),
+    (r"\bcheck[\s-]*headers?\b|\bheaders?\s+checks?\b", "Check headers", "ib", "check_headers"),
+    (r"\bclass[\s-]*versions?\b", "Class versions", "ib", "class_versions"),
+    (r"\binvalid[\s-]*includes?\b", "Invalid includes", "arch", "invalid_includes_status"),
+    (r"\bflaw[\s-]*finder\b", "Flawfinder", "ib", "flawfinder"),
+    (r"\blizard\b", "Lizard", "ib", "lizard"),
+    (r"\bprofiling\b", "Profiling", "ib", "profiling"),
+    (r"\bvtune\b", "VTune", "ib", "vtune"),
+    (r"\breco\s+event\s+loop\b", "Reco event loop", "ib", "reco_event_loop"),
+    (r"\bpie[\s-]*chart\b", "Pie chart", "ib", "piechart"),
+    (r"\bdqm\s+tests?\b", "DQM tests", "ib", "dqm_tests"),
+    (r"\bubsan\s+logs?\b", "UBSAN logs", "ib", "ubsan_logs"),
+    (r"\bfw[\s-]*lite\b", "FWLite", "arch", "fwlite_status"),
+    (r"\bq\s*/\s*a\b|\bqa\s+(?:checks?|tests?|row|results?)\b|\bdup(?:licate)?[\s_-]*dict\b", "Q/A", "arch", "qa_status"),
+    (r"(?<![-\w])gpus?(?![-\w])|\brntuple\b", "GPU and RNTuple runs", "gpu", None),
+    (r"\bpatch\s+(?:ib|build)s?\b|\bfull\s+(?:ib|build)s?\b|\bis\s+\S+\s+a\s+patch\b|\b(?:a\s+)?patch\s+or\s+(?:a\s+)?full\b", "Full or patch build", "kind", None),
+    (r"\bexternals?\b|\bcmsdist\b", "Externals (cmsdist) changes", "externals", None),
+)
+# groups as the dashboard's menus show them
+_DASHBOARD_GROUPS = (
+    (r"\bstatic[\s-]*analysis\b", ("static_checks", "clang_analyzer", "check_headers", "invalid_includes_status", "flawfinder", "lizard", "class_versions")),
+    (r"\brun[\s-]*time\s+analysis\b", ("profiling", "vtune", "reco_event_loop", "piechart", "hlt_p2_timing")),
+)
+_DASHBOARD_STATUS_TEXT = {"passed": "✅ passed", "error": "❌ failed", "failed": "❌ failed", "warning": "⚠️ warning",
+                          "inprogress": "⏳ still running", "found": "a report exists (open it on the IB page)", "not-found": "no result"}
+
+
+def _dashboard_status(value) -> str:
+    return _DASHBOARD_STATUS_TEXT.get(value, f"`{value}`") if value else "not in the imported data"
+
+
+def _dashboard_row_answer(question: str, sid: str) -> str | None:
+    """ "did HLT pass in X?", "static checks of X?", "GPU tests in X?", "is X a patch IB?", "which externals changed in X?":
+    the IB dashboard's own rows, from the IB page facts. Before these were imported, other answers caught these questions
+    and answered something else (found 2026-12-07: HLT read as the HLT flavour, the clang analyzer as Clang warnings,
+    GPU as "not imported")."""
+    if "\n" in question.strip() or len(question) > 250 or re.search(
+            r"Begin\s+Fatal\s+Exception|Exception\s+Message|%MSG|Traceback|exception\s+of\s+category", question, re.IGNORECASE):
+        return None   # a pasted log goes to the paste search, whatever words it contains
+    if re.search(r"\b(?:prs?|pull\s+requests?|issues?|why|cause[ds]?|broke|fix(?:ed)?|which\s+workflows?)\b", question, re.IGNORECASE) \
+            and not re.search(r"\bexternals?\b|\bcmsdist\b", question, re.IGNORECASE):
+        return None   # the cause and PR questions have their own answers; these rows only give the dashboard's status
+    tag_match = IB_TAG_RE.search(question)
+    by_prop = {row[3]: row for row in _DASHBOARD_ROWS if row[3]}
+    asked = [row for row in _DASHBOARD_ROWS if re.search(row[0], question, re.IGNORECASE)
+             and (row[2] != "externals" or tag_match)]   # "which PR updated the ROOT externals?" has its own answer
+    for pattern, props in _DASHBOARD_GROUPS:
+        if re.search(pattern, question, re.IGNORECASE):
+            asked += [by_prop[p] for p in props if by_prop[p] not in asked]
+    if re.search(r"\bhlt\b", question, re.IGNORECASE) and re.search(r"\bbuild", question, re.IGNORECASE):
+        asked = [row for row in asked if row[3] != "hlt_tests"]   # "did the HLT build pass" is the HLT flavour
+    if not asked:
+        return None
+    tag = tag_match.group(1) if tag_match else (_latest_ib_contexts.get(sid) or default_ib())
+    if not tag:
+        return None
+    driver = get_driver()
+    try:
+        with driver.session() as session:
+            summary = session.run("MATCH (s:IBSummary {tag:$t}) RETURN properties(s) AS p", t=tag).single()
+            archs = [dict(r) for r in session.run(
+                "MATCH (ib:IB {tag:$t}) RETURN ib.arch AS arch, properties(ib) AS p, "
+                "[(pr:PR)-[:CMSDIST_MERGED_BEFORE]->(ib) | {number:pr.number, title:pr.title}] AS externals ORDER BY arch", t=tag)]
+            runs = [dict(r) for r in session.run(
+                "MATCH (x:ExtraTestRun) WHERE x.tag = $t OR x.key STARTS WITH $t + '|' "
+                "RETURN x.tag AS tag, x.arch AS arch, x.kind AS kind, x.device AS device, x.status AS status, x.failed AS failed, "
+                "x.known_failed AS known, x.done AS done ORDER BY kind, tag, arch, device", t=tag)] if any(r[2] == "gpu" for r in asked) else []
+    finally:
+        driver.close()
+    if not archs:
+        return f"`{tag}` is not imported."
+    page = summary["p"] if summary else {}
+    lines = [f"On the IB dashboard for `{tag}`:"]
+    for _, label, where, prop in asked:
+        if where == "ib":
+            ran_on = page.get(f"{prop}_arch")
+            lines.append(f"- **{label}:** {_dashboard_status(page.get(prop)) if summary else 'not in the imported data'}"
+                         + (f" (on `{ran_on}`)" if ran_on else ""))
+        elif where == "arch":
+            values = [f"`{a['arch']}` {_dashboard_status(a['p'].get(prop))}" for a in archs if a["p"].get(prop)]
+            lines.append(f"- **{label}:** " + ("; ".join(values) if values else "no result on any architecture"))
+        elif where == "kind":
+            kinds = []
+            for a in archs:
+                kind, base = a["p"].get("build_kind"), a["p"].get("cmsdist_base")
+                kinds.append(f"`{a['arch']}` " + ("**patch** (CMSSW rebuilt on the externals of `" + base + "`)" if kind == "patch"
+                                                  else "**full** (externals built for this IB)" if kind == "full" else "not known"))
+            lines.append(f"- **{label}:** " + "; ".join(kinds))
+        elif where == "externals":
+            lines.append(f"- **{label}** new in this IB:")
+            for a in archs:
+                prs = ", ".join(f"cmsdist #{p['number']} {p['title'] or ''}".strip() for p in a["externals"])
+                reused = a["p"].get("build_kind") == "patch"
+                lines.append(f"  - `{a['arch']}`: " + (prs or ("none: a patch build, its externals come from `" + str(a["p"].get("cmsdist_base")) + "`"
+                                                              if reused else "none")))
+        elif where == "gpu":
+            if not runs:
+                lines.append(f"- **{label}:** none recorded for this IB")
+                continue
+            lines += ["", "| Run | IB | Architecture | Device | Status | Failures | Finished |", "| --- | --- | --- | --- | --- | ---: | --- |"]
+            names = {"gpu_unit_tests": "GPU unit tests", "gpu_relvals": "GPU RelVals", "rntuple_relvals": "RNTuple RelVals"}
+            for r in runs:
+                failures = "" if r["failed"] is None else str(r["failed"])
+                if r.get("known"):
+                    failures += f" (+{r['known']} known)"
+                finished = "⏳ still running" if r["done"] is False else "yes" if r["done"] else "-"
+                lines.append(f"| {names.get(r['kind'], r['kind'])} | `{r['tag']}` | `{r['arch']}` | {r['device']} | "
+                             f"{_dashboard_status(r['status'])} | {failures} | {finished} |")
+            lines.append("")
+            lines.append("These are each run's summary; which workflows failed on a GPU is not imported.")
+    return "\n".join(lines)
+
+
 def _relval_das_error_lines(labelled_records: list[tuple[str, dict]], cap: int = 8) -> list[str]:
     """Name the DAS-error workflows a RelVal table counts but excludes from "Failing":
     step 1 could not get its input files from DAS, so nothing ran (found 2026-10-15:
@@ -1617,6 +1746,7 @@ def _relval_scope_summary(records: list[dict], heading: str, sub_ib_variants: li
         lines.extend(failing_lines)
     lines.extend(_relval_known_error_lines([(record["arch"], record) for record in records]))
     lines.extend(_relval_das_error_lines([(record["arch"], record) for record in records]))
+    lines.extend(_relvals_running_lines(records))
     missing = _relval_archs_without_results({record["tag"] for record in records})
     if missing:
         lines.append("")
@@ -1873,7 +2003,7 @@ def _unittest_scope_records(tag: str) -> list[dict]:
                 "sum(CASE WHEN unit_test.status = 'PASSED' THEN 1 ELSE 0 END) AS passed, "
                 "sum(CASE WHEN unit_test.status = 'FAILED' THEN coalesce(unit_test.errors, 0) ELSE 0 END) AS errors "
                 "WHERE total > 0 "
-                "RETURN ib.arch AS arch, coalesce(ib.is_unittest_default, false) AS is_default, "
+                "RETURN ib.arch AS arch, coalesce(ib.is_prod_arch, false) AS is_default, "
                 "total, failed, passed, errors ORDER BY arch",
                 tag=tag,
             )]
@@ -4678,7 +4808,7 @@ def _build_warning_answer(question: str, context_tag: str | None = None) -> str 
                 "RETURN ib.arch AS arch, ib.build_status AS status, "
                 "coalesce(ib.comp_warnings, 0) AS comp_warnings, "
                 "coalesce(ib.ignored_warnings, 0) AS ignored_warnings, "
-                "coalesce(ib.is_relval_default, false) AS is_default "
+                "coalesce(ib.is_prod_arch, false) AS is_default "
                 "ORDER BY arch",
                 tag=tag,
             )]
@@ -5774,7 +5904,7 @@ def _ib_results_summary_answer(
          RETURN ib.tag AS ib_tag,
              ib.variant AS variant,
              ib.arch AS arch,
-               coalesce(ib.is_relval_default, false) AS is_default,
+               coalesce(ib.is_prod_arch, false) AS is_default,
                ib.build_status AS build_status,
                coalesce(ib.comp_warnings, 0) AS build_warnings,
                coalesce(ib.ignored_warnings, 0) AS ignored_warnings,
@@ -5783,7 +5913,8 @@ def _ib_results_summary_answer(
                      AND coalesce(item.known_error, false) = false]) AS relval_failed,
                size(unit_tests) AS unit_test_total,
                size([item IN unit_tests WHERE item.status = 'FAILED']) AS unit_test_failed,
-               reduce(total = 0, item IN unit_tests | total + coalesce(item.errors, 0)) AS unit_test_errors
+               reduce(total = 0, item IN unit_tests | total + coalesce(item.errors, 0)) AS unit_test_errors,
+               ib.relvals_done AS relvals_done
         ORDER BY CASE WHEN ib.tag = $tag THEN 0 ELSE 1 END, ib.tag, arch
     """
     driver = get_driver()
@@ -5845,6 +5976,7 @@ def _ib_results_summary_answer(
         lines.extend(["", "Imported sub-IB variants:"])
         for variant_tag, variant_results in variant_rows.items():
             lines.extend(["", f"### `{variant_tag}`", "", *format_rows(variant_results)])
+    lines.extend(_relvals_running_lines([{"tag": r["ib_tag"], "arch": r["arch"], "relvals_done": r.get("relvals_done")} for r in rows]))
     lines.append("")
     lines.append("Build warnings are CMS queue-summary counts; RelVal and UnitTest values are imported aggregate results. Sub-IB results are shown separately and are not combined with the primary IB.")
     return "\n".join(lines)
@@ -6179,7 +6311,7 @@ def _clang_warning_answer(question: str, context_tag: str | None = None) -> str 
                 "MATCH (ib:IB {tag:$tag}) "
                 "OPTIONAL MATCH (ib)-[:REPORTED]->(warning:Warning) "
                 "WITH ib, count(warning) AS locations, coalesce(sum(warning.count), 0) AS occurrences "
-                "RETURN ib.arch AS arch, coalesce(ib.is_relval_default, false) AS is_default, "
+                "RETURN ib.arch AS arch, coalesce(ib.is_prod_arch, false) AS is_default, "
                 "locations, occurrences, "
                 "EXISTS { MATCH (s:ImportState) WHERE s.source_id STARTS WITH 'clang:' + ib.tag + ':' + ib.arch + ':' } "
                 "AS parsed ORDER BY arch",
@@ -16155,15 +16287,22 @@ def _arch_scope_answer(question: str) -> str | None:
         latest = _latest_ib_records(None, _requested_release_series(question))
         if not latest:
             return None
+        tag = latest[0]["tag"]
+        release = re.sub(r"_\d{4}-\d{2}-\d{2}-\d{4}$", "", tag)
         driver = get_driver()
         try:
             with driver.session() as session:
-                rows = [dict(r) for r in session.run("MATCH (ib:IB {tag:$t}) RETURN ib.arch AS arch, coalesce(ib.is_relval_default, false) AS relval, coalesce(ib.is_unittest_default, false) AS unit ORDER BY arch", t=latest[0]["tag"])]
+                rows = [dict(r) for r in session.run("MATCH (ib:IB {tag:$t}) RETURN ib.arch AS arch, ib.is_prod_arch AS prod ORDER BY arch", t=tag)]
+                queue = session.run("MATCH (q:ReleaseQueue {name:$r}) RETURN q.prod_arch AS prod", r=release).single()
         finally:
             driver.close()
-        flagged = [r["arch"] for r in rows if r["relval"] or r["unit"]]
-        return (f"Architectures flagged default in `{latest[0]['tag']}`: " + (", ".join(f"`{a}`" for a in flagged) if flagged else "none") + ". "
-                "That flag comes from the IB data; I don't have which architecture production uses.")
+        # the IB's own production architecture (the dashboard shows it all green), else the release's today
+        prod = next((r["arch"] for r in rows if r["prod"]), None) or (queue["prod"] if queue else None)
+        others = [f"`{r['arch']}`" for r in rows if r["arch"] != prod]
+        if not prod:
+            return f"The production architecture of `{release}` is not in the imported IB data. `{tag}` is built on: " + ", ".join(f"`{r['arch']}`" for r in rows) + "."
+        return (f"The production (default) architecture of `{release}` is `{prod}` (all green on the IB dashboard), as in its newest IB `{tag}`."
+                + (f" That IB is also built on: {', '.join(others)}." if others else ""))
     only = re.fullmatch(r"\s*(relvals?|rel\s*vals?|unit\s*tests?)\s+(?:on|for)\s+(el\d+|slc\d+|fc\d+)\s+only\s*[?.!]*\s*", question, re.IGNORECASE)
     if only:
         tag = _latest_or_named_tag(question)
@@ -17996,7 +18135,9 @@ def _error_line_answer(question: str) -> str | None:
 
 _NOT_IMPORTED_TOPICS = (
     (r"(?<![-\w])gpus?(?![-\w])[^?]*\b(?:relvals?|ibs?|workflows?|failures?|failing|results?|tests?)\b|\b(?:relvals?|workflows?|failures?|failing)\b[^?]*(?<![-\w])(?:on\s+)?gpus?(?![-\w])|\brntuple\s+relvals?\b",
-     "the GPU and RNTuple RelVal results: they are in the source data but not imported yet, so no answer here counts them"),
+     # since 2026-12-07 each GPU/RNTuple run's summary per IB is imported (ExtraTestRun, answered by _dashboard_row_answer)
+     "which workflows failed in the GPU and RNTuple RelVals (those per-workflow results are not imported). Each run's "
+     "summary per IB is: passed or failed, how many failures, still running; ask e.g. \"GPU tests in [IB tag]\""),
     (r"\bwho\s+(?:reviewed|approved|signed(?:\s+off)?)\b", "who reviewed a PR, only its labels and who wrote it"),
     (r"\bwho\s+closed\b", "who closed an Issue, only that it was closed and when"),
     (r"\bdid\s+(?:the\s+)?[\w.-]+\s+(?:update|upgrade|change|bump|merge)\s+(?:break|cause)\b",
@@ -19467,6 +19608,20 @@ def _build_progress_answer(question: str) -> str | None:
         lines.append("- Results still coming in (compared with its previous build): " + "; ".join(partial) + ".")
     if waiting:
         lines.append("- No RelVal results yet: " + ", ".join(waiting) + ".")
+    # the dashboard's own word on each architecture's RelVals ('*' = still running), when its file says
+    driver = get_driver()
+    try:
+        with driver.session() as session:
+            done = [dict(r) for r in session.run("MATCH (ib:IB {tag:$t}) WHERE ib.relvals_done IS NOT NULL "
+                                                 "RETURN ib.arch AS arch, ib.relvals_done AS done ORDER BY arch", t=tag)]
+    finally:
+        driver.close()
+    if done:
+        running = [f"`{r['arch']}`" for r in done if not r["done"]]
+        finished = [f"`{r['arch']}`" for r in done if r["done"]]
+        lines.append("- On the IB dashboard, RelVals " + "; ".join(
+            part for part in ((f"⏳ still running on {', '.join(running)}" if running else ""),
+                              (f"finished on {', '.join(finished)}" if finished else "")) if part) + ".")
     return "\n".join(lines)
 
 
@@ -22625,6 +22780,11 @@ def _chat(req: ChatRequest):
         pasted_line = _pasted_exception_response(sid, original_question, original_question)
         if pasted_line:
             return pasted_line
+
+    # before the flavour rewrite, which reads "HLT tests" as the HLT flavour
+    dashboard_row = _dashboard_row_answer(original_question, sid)
+    if dashboard_row:
+        return _chat_response(sid, original_question, dashboard_row, "deterministic:dashboard_row")
 
     shift_rewrite = _shift_question_rewrite(original_question)
     if shift_rewrite and _is_plain_arch_overview(original_question) and _rewrite_lost_arch_word(original_question, shift_rewrite):

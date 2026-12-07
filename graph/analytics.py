@@ -818,6 +818,55 @@ def pr_files(number: int, repo: str = "cmssw", path: str | None = None) -> dict:
     return result
 
 
+def default_ib() -> str | None:
+    """The dashboard's default IB: the newest primary IB of the default release (structure.json's default_release)."""
+    rows = _rows("MATCH (q:ReleaseQueue {is_default_release:true}) MATCH (ib:IB) WHERE ib.tag STARTS WITH q.name + '_' AND ib.variant IS NULL "
+                 "RETURN ib.tag AS tag ORDER BY right(ib.tag, 15) DESC LIMIT 1")
+    return rows[0]["tag"] if rows else None
+
+
+def ib_overview(tag: str | None = None, arch: str | None = None) -> dict:
+    """Everything the IB dashboard shows for one IB (default: the dashboard's default IB): per architecture production or not, full or patch build, build, RelVals (still running or not), unit tests, AddOn, FWLite, Q/A, externals (cmsdist) changes, GPU/RNTuple runs; per IB HLT, Crab, static analysis and run-time analysis; its flavours (sub-IBs). One call for "tell me about <IB>" or "what is the default IB"."""
+    tag = (tag or "").strip() or default_ib()
+    if not tag:
+        return {"error": "no default release imported (structure.json)"}
+    archs = _rows(
+        "MATCH (ib:IB {tag:$tag}) WHERE $arch IS NULL OR ib.arch CONTAINS $arch "
+        "OPTIONAL MATCH (ib)-[:RAN_RELVAL]->(r:RelVal) "
+        "WITH ib, count(r) AS workflows, sum(CASE WHEN r.status='FAILED' AND NOT coalesce(r.known_error, false) THEN 1 ELSE 0 END) AS failed, "
+        "sum(CASE WHEN r.status='FAILED' AND coalesce(r.known_error, false) THEN 1 ELSE 0 END) AS known, "
+        "sum(CASE WHEN r.status='DAS_ERROR' THEN 1 ELSE 0 END) AS das "
+        "OPTIONAL MATCH (ib)-[:RAN_UNITTEST]->(u:UnitTest) "
+        "WITH ib, workflows, failed, known, das, count(u) AS packages, sum(CASE WHEN u.status='FAILED' THEN 1 ELSE 0 END) AS failing_packages, "
+        "sum(CASE WHEN u.status='FAILED' THEN coalesce(u.errors, 1) ELSE 0 END) AS failing_tests "
+        "RETURN ib.arch AS arch, ib.is_prod_arch AS production, ib.build_kind AS build_kind, ib.cmsdist_base AS externals_from, "
+        "ib.build_status AS build, ib.comp_warnings AS compilation_warnings, ib.addon_status AS addon, ib.fwlite_status AS fwlite, "
+        "ib.qa_status AS qa, ib.invalid_includes_status AS invalid_includes, ib.relvals_done AS relvals_done, "
+        "workflows, failed, known, das, packages, failing_packages, failing_tests, "
+        "[(pr:PR)-[:CMSDIST_MERGED_BEFORE]->(ib) | '#' + toString(pr.number) + ' ' + coalesce(pr.title, '')] AS externals_changes, "
+        "[(ib)-[:RAN_EXTRA_TEST]->(x) | {kind:x.kind, device:x.device, status:x.status, failed:x.failed, done:x.done}] AS gpu_rntuple "
+        "ORDER BY arch", tag=tag, arch=arch or None)
+    if not archs:
+        return {"tag": tag, "error": "this IB is not imported" + (f" on an architecture matching '{arch}'" if arch else "")}
+    for row in archs:
+        row["relvals"] = {"workflows": row.pop("workflows"), "failed_as_dashboard": row["failed"] + row["das"],
+                          "failed_not_known": row.pop("failed"), "known_errors": row.pop("known"), "das_errors": row.pop("das"),
+                          "still_running": row.pop("relvals_done") is False}
+        row["unit_tests"] = {"packages": row.pop("packages"), "failing_packages": row.pop("failing_packages"),
+                             "failing_tests_as_dashboard": row.pop("failing_tests")}
+    summary = _rows("MATCH (s:IBSummary {tag:$tag}) RETURN properties(s) AS p", tag=tag)
+    per_ib = {k: v for k, v in (summary[0]["p"] if summary else {}).items() if v is not None and k not in ("tag", "source_id")}
+    parent = _rows("MATCH (ib:IB {tag:$tag}) RETURN ib.parent_tag AS parent, ib.variant AS variant LIMIT 1", tag=tag)[0]
+    flavours = _rows("MATCH (ib:IB) WHERE ib.parent_tag = $parent AND ib.tag <> $parent RETURN DISTINCT ib.variant AS flavour, ib.tag AS tag ORDER BY flavour",
+                     parent=parent["parent"] or tag)
+    prs = _rows("MATCH (pr:PR {repo:'cmssw'})-[:MERGED_BEFORE]->(:IB {tag:$tag}) RETURN DISTINCT pr.number AS number, pr.title AS title ORDER BY number", tag=tag)
+    return {"tag": tag, "flavour": parent["variant"] or "DEFAULT (primary)", "primary_tag": parent["parent"] or tag,
+            "architectures": archs, "per_ib_results": per_ib, "cmssw_prs_new_in_this_ib": {"count": len(prs), "first": prs[:15]},
+            "flavours_of_this_ib": [f"{r['flavour']}: {r['tag']}" for r in flavours] if not parent["variant"] else [],
+            "note": "relvals.failed_as_dashboard = failures not marked known + DAS errors (the dashboard's count); counts are workflows. "
+                    "unit_tests.failing_tests_as_dashboard counts tests, failing_packages packages. still_running: the dashboard's '*'."}
+
+
 ANALYTICS_TOOLS = {
     f.__name__: f for f in (pr_files, prs_touching_path, pr_origin,relval_counts, ib_coverage, release_health, compare_relvals, workflow_history, flaky_workflows, search_github, warning_counts,
-                                           log_problem_counts, exception_counts, unit_test_changes, build_status_list)}
+                                           log_problem_counts, exception_counts, unit_test_changes, build_status_list, ib_overview)}

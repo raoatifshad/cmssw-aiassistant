@@ -25,7 +25,9 @@ from build_graph import (
 
 
 class IncrementalGraphTests(unittest.TestCase):
-    def test_relval_default_records_exclude_specialized_architectures(self):
+    def test_relval_default_records_keep_architectures_with_gpu_or_rntuple_results(self):
+        # ":gpu;..." / ":other;..." are extras of that architecture, not another one: the production architecture
+        # el9_amd64_gcc14 carries them in every recent IB and was dropped (found 2026-12-07)
         records = relval_default_records({
             "CMSSW_20_1_X_2026-08-10-1100": (
                 "el8_amd64_gcc13:gpu;amd_mi300x,"
@@ -36,6 +38,8 @@ class IncrementalGraphTests(unittest.TestCase):
         })
 
         self.assertEqual(records, [
+            {"tag": "CMSSW_20_1_X_2026-08-10-1100", "arch": "el8_amd64_gcc13"},
+            {"tag": "CMSSW_20_1_X_2026-08-10-1100", "arch": "el9_amd64_gcc13"},
             {"tag": "CMSSW_20_1_X_2026-08-10-1100", "arch": "el9_amd64_gcc14"},
             {"tag": "CMSSW_13_0_X_2026-08-02-0000", "arch": "el8_amd64_gcc11"},
             {"tag": "CMSSW_13_0_X_2026-08-02-0000", "arch": "slc7_amd64_gcc11"},

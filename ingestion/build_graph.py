@@ -580,14 +580,17 @@ def ingest_relvals(driver, root: Path, force: bool = False, reconcile: bool = Fa
 
 
 def relval_default_records(defaults: dict) -> list[dict]:
-    """Extract default architectures from cmsrepo's comma-separated descriptors."""
+    """The architectures that have results, from *AvailableResults.json: comma-separated items, each an
+    architecture with optional extras ("el9_amd64_gcc14:gpu;nvidia_t4;...:other;rntuple"). Not the default:
+    the production architecture is IB.is_prod_arch (ingest_ib_pages)."""
     records = []
     for tag, descriptor in defaults.items():
         if not isinstance(tag, str) or not isinstance(descriptor, str):
             continue
         for entry in descriptor.split(","):
-            arch, separator, _ = entry.strip().partition(":")
-            if arch and not separator:
+            # an item with extras is still an architecture (found 2026-12-07: they were dropped, the production one among them)
+            arch = entry.strip().partition(":")[0]
+            if arch:
                 records.append({"tag": tag, "arch": arch})
     return records
 
@@ -761,6 +764,146 @@ def ingest_build_statuses(driver, root: Path, force: bool = False) -> int:
         count, _ = _ingest_build_status_file(driver, path, force)
         total += count
     print(f"  Build statuses imported: {total}")
+    return total
+
+
+# ---------------------------------------------------------------- IB page facts
+# Everything the IB dashboard shows that is not imported elsewhere, read with the
+# dashboard's own rules (cmssdt-18V: ShowArchContext.js, ComparisonTable.js).
+
+# source field -> IBSummary property. Values as in the source: passed, error, warning,
+# inprogress, found, not-found. Some carry the architecture they ran on.
+IB_SUMMARY_STATUS_FIELDS = {
+    "hlt_tests": "hlt_tests", "crab_tests": "crab_tests", "check-headers": "check_headers",
+    "dqm_tests": "dqm_tests", "flawfinder": "flawfinder", "lizard": "lizard", "profiling": "profiling",
+    "ubsan-logs": "ubsan_logs", "clang_analyzer": "clang_analyzer", "class_versions": "class_versions",
+    "static_checks_v2": "static_checks", "hlt-p2-timing": "hlt_p2_timing", "vtune": "vtune",
+    "reco_event_loop": "reco_event_loop", "piechart": "piechart",
+}
+# per-architecture lists of {arch, passed} -> IB property
+IB_ARCH_STATUS_FIELDS = {"fwlite": "fwlite_status", "dupDict": "qa_status", "invalid_includes": "invalid_includes_status"}
+
+
+def _release_queue(tag: str) -> str:
+    """CMSSW_20_1_ROOT6_X_2026-12-06-2300 -> CMSSW_20_1_X (the dashboard colours a flavour by its release)."""
+    return re.sub(r"_\d{4}-\d{2}-\d{2}-\d{4}$", "", ib_parent_tag(tag)[0])
+
+
+def _status_text(value) -> str | None:
+    if isinstance(value, bool):
+        return "passed" if value else "failed"
+    return str(value) if value not in (None, "") else None
+
+
+def build_kind(tag: str, arch: str, cmsdist_tag: str | None) -> tuple[str | None, str | None]:
+    """Full or patch IB, the dashboard's rule (checkIfItIsAPatch): a patch reuses the externals
+    (cmsdist) built for an earlier IB. Returns (kind, that earlier IB) or (None, None) if unknown."""
+    if not cmsdist_tag or cmsdist_tag == "Not Found":
+        return None, None
+    if cmsdist_tag in (f"IB/{tag}/{arch}", f"ERR/{tag}/{arch}"):
+        return "full", None
+    return "patch", cmsdist_tag.replace("IB/", "", 1).replace("ERR/", "", 1).replace(f"/{arch}", "")
+
+
+def ib_page_records(data: dict, prod_archs: dict) -> dict:
+    """The facts of one CMSSW_<queue>.json, per IB architecture, per IB, cmsdist PRs and GPU/RNTuple runs."""
+    out = {"archs": [], "summaries": [], "cmsdist_prs": [], "extra": []}
+    for entry in data.get("comparisons", []) if isinstance(data, dict) else []:
+        tag = entry.get("release_name") or ""
+        if not entry.get("isIB") or not IB_TAG_PATTERN.fullmatch(tag):
+            continue   # releases and the upcoming-IB placeholder are not IBs
+        prod = entry.get("prod_arch") or prod_archs.get(_release_queue(tag))
+        tested = set(entry.get("tests_archs") or [])
+        cmsdist = entry.get("cmsdistTags") or {}
+        done = {r.get("arch"): r.get("done") for r in entry.get("relvals") or [] if r.get("arch")}
+        statuses = {field: {r.get("arch"): _status_text(r.get("passed")) for r in entry.get(field) or [] if r.get("arch")}
+                    for field in IB_ARCH_STATUS_FIELDS}
+        archs = tested | set(cmsdist) | set(done) | {r.get("arch") for r in entry.get("builds") or [] if r.get("arch")}
+        for arch in sorted(a for a in archs if a):
+            kind, base = build_kind(tag, arch, cmsdist.get(arch))
+            props = {"is_prod_arch": (arch == prod) if prod else None, "build_kind": kind, "cmsdist_base": base,
+                     "relvals_done": done.get(arch), "tested": arch in tested if tested else None}
+            props.update({prop: statuses[field].get(arch) for field, prop in IB_ARCH_STATUS_FIELDS.items()})
+            out["archs"].append({"tag": tag, "arch": arch, "props": props})
+        summary = {"release_queue": entry.get("release_queue") or _release_queue(tag), "prod_arch": prod}
+        for field, prop in IB_SUMMARY_STATUS_FIELDS.items():
+            value = entry.get(field)
+            summary[prop] = _status_text(value.get("status")) if isinstance(value, dict) else _status_text(value)
+            summary[prop + "_arch"] = value.get("arch") if isinstance(value, dict) else None
+        out["summaries"].append({"tag": tag, "props": summary})
+        for arch, prs in (entry.get("cmsdist_merged_prs") or {}).items():
+            for pr in prs or []:
+                if str(pr.get("number", "")).isdigit():
+                    out["cmsdist_prs"].append({"tag": tag, "arch": arch, "number": int(pr["number"]),
+                                               "title": pr.get("title"), "author": pr.get("author_login")})
+        for section, kind in (("qa", "gpu_unit_tests"), ("relvals", "gpu_relvals")):
+            for key, item in ((entry.get("gpu_data") or {}).get(section) or {}).items():
+                out["extra"].append(_extra_run(tag, kind, key, item, item.get("gpu")))
+        for key, item in ((entry.get("other_data") or {}).get("relvals") or {}).items():
+            out["extra"].append(_extra_run(tag, "rntuple_relvals" if item.get("other") == "rntuple" else f"{item.get('other')}_relvals",
+                                           key, item, item.get("other")))
+    return out
+
+
+def _extra_run(tag: str, kind: str, key: str, item: dict, device: str | None) -> dict:
+    """One GPU or RNTuple run as the IB summary reports it (its own release_name is the flavour, e.g. ROCM10)."""
+    details = item.get("details") or {}
+    number = lambda v: int(v) if str(v).lstrip("-").isdigit() else None
+    run_tag = item.get("release_name") or tag
+    return {"key": f"{tag}|{kind}|{key}", "tag": run_tag, "arch": item.get("arch"), "kind": kind, "device": device,
+            "status": _status_text(item.get("passed")), "done": item.get("done"),
+            "failed": number(details.get("num_failed", details.get("num_fails"))),
+            "known_failed": number(details.get("known_failed")), "passed": number(details.get("num_passed"))}
+
+
+def _ingest_ib_page_file(driver, path: Path, prod_archs: dict, force: bool) -> int:
+    source_id = f"ib-page:{path.resolve()}"
+    digest = json_hash([file_hash(path), prod_archs])
+    if not source_needs_import(driver, source_id, digest, force):
+        return 0
+    records = ib_page_records(json.loads(path.read_text()), prod_archs)
+    with driver.session() as session:
+        # MATCH, never MERGE: the IBs come from the build/RelVal/unit-test imports; a None removes a stale value
+        session.run("UNWIND $rows AS r MATCH (ib:IB {ib_key:r.tag + ':' + r.arch}) SET ib += r.props", rows=records["archs"])
+        session.run("UNWIND $rows AS r MERGE (s:IBSummary {tag:r.tag}) SET s += r.props, s.source_id=$source_id "
+                    "WITH s, r MATCH (ib:IB {tag:r.tag}) MERGE (s)-[:COVERS]->(ib)", rows=records["summaries"], source_id=source_id)
+        # its own edge: MERGED_BEFORE means cmssw PRs to the PR-cause and merged-PR answers
+        session.run("UNWIND $rows AS r MATCH (ib:IB {ib_key:r.tag + ':' + r.arch}) "
+                    "MERGE (pr:PR {repo:'cmsdist', number:r.number}) "
+                    "SET pr.pr_key=coalesce(pr.pr_key, 'cmsdist:' + toString(r.number)), pr.title=coalesce(pr.title, r.title) "
+                    "MERGE (pr)-[rel:CMSDIST_MERGED_BEFORE]->(ib) SET rel.author_login=r.author, rel.source_id=$source_id",
+                    rows=records["cmsdist_prs"], source_id=source_id)
+        session.run("UNWIND $rows AS r MATCH (ib:IB {ib_key:r.tag + ':' + r.arch}) "
+                    "MERGE (x:ExtraTestRun {key:r.key}) SET x += r, x.source_id=$source_id "
+                    "MERGE (ib)-[:RAN_EXTRA_TEST]->(x)", rows=records["extra"], source_id=source_id)
+    mark_source_imported(driver, source_id, digest, "ib-page", path)
+    return len(records["archs"])
+
+
+def release_queue_records(structure: dict, prod_archs: dict) -> list[dict]:
+    """structure.json: each release and its flavours (DEFAULT = the release itself), and the dashboard's default release."""
+    default = structure.get("default_release")
+    return [{"name": name, "flavours": list(structure.get(name) or [name]), "prod_arch": prod_archs.get(name),
+             "is_default_release": name == default}
+            for name in structure.get("all_prefixes") or [] if isinstance(name, str)]
+
+
+def ingest_ib_pages(driver, root: Path, force: bool = False) -> int:
+    """Run after the build/RelVal/unit-test imports: it only adds facts to IBs that exist."""
+    if not root.is_dir():
+        print(f"  IB page facts: path not found {root}")
+        return 0
+    latest, structure = root / "LatestIBsSummary.json", root / "structure.json"
+    prod_archs = (json.loads(latest.read_text()).get("prod_archs") or {}) if latest.is_file() else {}
+    total = sum(_ingest_ib_page_file(driver, path, prod_archs, force) for path in sorted(root.glob("CMSSW_*.json")))
+    if structure.is_file():
+        source_id, digest = f"release-structure:{structure.resolve()}", json_hash([file_hash(structure), prod_archs])
+        if source_needs_import(driver, source_id, digest, force):
+            with driver.session() as session:
+                session.run("UNWIND $rows AS r MERGE (q:ReleaseQueue {name:r.name}) SET q += r, q.source_id=$source_id",
+                            rows=release_queue_records(json.loads(structure.read_text()), prod_archs), source_id=source_id)
+            mark_source_imported(driver, source_id, digest, "release-structure", structure)
+    print(f"  IB page facts imported: {total} IB architectures")
     return total
 
 
@@ -1477,6 +1620,7 @@ def main():
     if args.es_exceptions_json:
         ingest_es_exceptions(driver, Path(args.es_exceptions_json), args.force)
     ingest_unittests(driver, cmsrepo / "data" / "unitTests", args.force, args.reconcile)
+    ingest_ib_pages(driver, cmsrepo / "data", args.force)
     ingest_prs(driver, cmsrepo / "data" / "prs", args.force, args.reconcile)
     pr_cache = ingest_pr_cache(driver, cmsrepo / "cmssw-prs-cache.json", args.force)
     ingest_merged_prs(driver, cmsrepo / "data" / "merged_prs_summary.json", args.force)
