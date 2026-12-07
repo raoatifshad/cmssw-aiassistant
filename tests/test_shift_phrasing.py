@@ -558,8 +558,10 @@ class HourThirteenTests(unittest.TestCase):
                 self.assertIsNone(handler(question), (handler.__name__, question))
 
     def test_gpu_questions_say_they_are_not_imported(self):
+        # per-workflow GPU results are not imported; each run's summary is (since 2026-12-07), so the answer points to it
         self.assertIn("not imported", _not_imported_answer("GPU IB failures"))
         self.assertIn("not imported", _not_imported_answer("which relvals fail on gpu?"))
+        self.assertIn("GPU tests in [IB tag]", _not_imported_answer("which relvals fail on gpu?"))
         self.assertIsNone(_not_imported_answer("what does the ib-run-gpu-relvals job do"))
         self.assertIsNone(_not_imported_answer("what are GPU relvals?"))
 

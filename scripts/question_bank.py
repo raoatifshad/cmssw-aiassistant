@@ -446,7 +446,29 @@ add("N7", "did 16_0 aarch64 finish?", all=[r"aarch64"])
 add("N7", ["test log problems new in CMSSW_20_1_X_2026-11-03-2300?", "which of them are serious?"], all=[r"All of them"])
 add("N7", "why did Configuration/PyReleaseValidation fail in CMSSW_20_1_NONLTO_X_2026-11-04-1100?", all=[r"X509"])
 
+# ---------------------------------------------------------------- IBP: one question per IB dashboard row
+# (added 2026-12-07 with the IB page facts; pinned to the IB of the screenshot the user checked)
+IBP = "CMSSW_20_1_X_2026-12-06-2300"     # prod el9_amd64; el8 + el9_amd64 patch on 12-06-0000; aarch64 full (PyTorch 2.15.0)
+add("IBP", "what is the default IB?", all=[r"CMSSW_20_1_X_20\d\d-\d\d-\d\d-\d{4}"], none=[r"(?i)no default flag"])
+add("IBP", "what is the production architecture?", all=[r"el9_amd64_gcc14"])
+add("IBP", f"is {IBP} a patch IB?", all=[r"(?i)patch"], any=[r"2026-12-06-0000"])
+add("IBP", f"which externals changed in {IBP}?", all=[r"PyTorch"])
+add("IBP", f"did the HLT tests pass in {IBP}?", all=[r"(?i)pass"])
+add("IBP", f"static checks result of {IBP}?", all=[r"(?i)pass"])
+add("IBP", f"clang analyzer result for {IBP}?", all=[r"(?i)warning"])
+add("IBP", "which flavours does 20_1 have?", all=[r"ROOT6"], any=[r"CLANG", r"ASAN"])
+add("IBP", f"were the GPU tests ok in {IBP}?", all=[r"(?i)gpu|nvidia|amd_"])
+add("IBP", f"tell me about {IBP}", all=[r"el9_amd64_gcc14"], any=[r"(?i)production", r"(?i)patch"])
+add("IBP", f"are the aarch64 RelVals of {IBP} still running?", any=[r"(?i)finished|done|not (?:still )?running|complete"])
+
 FACTS = [
+    (f"IBP: {IBP} el9_amd64 is production and a patch on 12-06-0000",
+     f"MATCH (ib:IB {{tag:'{IBP}', arch:'el9_amd64_gcc14'}}) RETURN ib.is_prod_arch AND ib.build_kind = 'patch' "
+     "AND ib.cmsdist_base = 'CMSSW_20_1_X_2026-12-06-0000' AS ok"),
+    (f"IBP: {IBP} aarch64 got PyTorch 2.15.0 (cmsdist #11047)",
+     f"MATCH (:PR {{repo:'cmsdist', number:11047}})-[:CMSDIST_MERGED_BEFORE]->(:IB {{tag:'{IBP}', arch:'el9_aarch64_gcc14'}}) RETURN true AS ok"),
+    (f"IBP: {IBP} HLT passed, clang analyzer warning",
+     f"MATCH (s:IBSummary {{tag:'{IBP}'}}) RETURN s.hlt_tests = 'passed' AND s.clang_analyzer = 'warning' AS ok"),
     ("N7: CMSSW_17_0_X_2026-11-04-1100 has 57 failed unit-test packages on el8",
      "MATCH (u:UnitTest {ib_tag:'CMSSW_17_0_X_2026-11-04-1100', arch:'el8_amd64_gcc13', status:'FAILED'}) RETURN count(u) = 57 AS ok"),
     ("N7: ROCm PluginNotFound on el10 in CMSSW_20_1_X_2026-11-03-2300",

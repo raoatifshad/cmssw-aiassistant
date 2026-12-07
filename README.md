@@ -18,7 +18,7 @@ backend over HTTP only (`VITE_CHAT_API_BASE`).
 | Where | What | How it is set up |
 |---|---|---|
 | `cmssdt-chatbot.cern.ch` (production VM, port 8001) | Neo4j + API + worker as containers | [deploy/vm/README.md](deploy/vm/README.md) |
-| `cmschatbot-01.cern.ch` (new VM, being set up) | the same stack, everything set up by Puppet | hostgroup `vocmssdt/sdt/cms_chatbot` in `ai/it-puppet-hostgroup-vocmssdt` |
+| `cmschatbot-02.cern.ch` (Puppet VM; users reach it at https://cmssdt.cern.ch/cmsbot/) | the same stack, everything set up by Puppet; port 8001 open only to the cmssdt.cern.ch frontend and cmssdt9-02 | hostgroup `vocmssdt/sdt/cms_chatbot` in `ai/it-puppet-hostgroup-vocmssdt` |
 | cmssdt (Jenkins) | scans the IB test logs and sends the results to the VM | [deploy/cmssdt/README.md](deploy/cmssdt/README.md) |
 | a developer PC | local stack, daily refresh, nightly tester | this README |
 
