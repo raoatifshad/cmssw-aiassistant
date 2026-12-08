@@ -1400,15 +1400,23 @@ def _sub_ib_variant_note(tag: str, sub_ib_variants: list[str] | None) -> str | N
     # how many fail there, so "how many relvals are failing" (primary: 0) and "what
     # workflows are failing" (with sub-IBs: 941) don't read as contradicting each other
     failing: dict[str, int] = {}
+    running: dict[str, list[str]] = {}
     try:
         driver = get_driver()
         try:
             with driver.session() as session:
                 for row in session.run(
                     "MATCH (ib:IB {parent_tag:$tag}) WHERE ib.variant IS NOT NULL "
-                    "MATCH (ib)-[:RAN_RELVAL]->(r:RelVal {status:'FAILED'}) WHERE NOT coalesce(r.known_error, false) "
+                    # counted as the IB dashboard does: failed plus DAS errors
+                    "MATCH (ib)-[:RAN_RELVAL]->(r:RelVal) WHERE r.status IN ['FAILED', 'DAS_ERROR'] "
+                    "AND NOT coalesce(r.known_error, false) "
                     "RETURN ib.variant AS variant, count(r) AS n", tag=tag):
                     failing[row["variant"]] = row["n"]
+                # the dashboard's '*': RelVals still running, so the count is only so far
+                for row in session.run(
+                    "MATCH (ib:IB {parent_tag:$tag}) WHERE ib.variant IS NOT NULL AND ib.relvals_done = false "
+                    "RETURN ib.variant AS variant, collect(ib.arch) AS archs ORDER BY variant", tag=tag):
+                    running[row["variant"]] = sorted(row["archs"])
         finally:
             driver.close()
     except Exception as exc:  # the note still works without counts
@@ -1416,8 +1424,11 @@ def _sub_ib_variant_note(tag: str, sub_ib_variants: list[str] | None) -> str | N
     counted = ""
     if failing:
         total = sum(failing.values())
-        counted = (f" Failing RelVals in them: **{total:,}** -- "
+        counted = (f" Failing RelVals in them on the IB dashboard (DAS errors included): **{total:,}** -- "
                    + ", ".join(f"`{v}` {n:,}" for v, n in sorted(failing.items(), key=lambda kv: -kv[1])) + ".")
+    if running:
+        counted += (" ⏳ Still running (shown with * on the IB dashboard), so their counts are only so far: "
+                    + "; ".join(f"`{v}` on " + ", ".join(f"`{a}`" for a in archs) for v, archs in running.items()) + ".")
     return (
         f"`{tag}` also has {len(sub_ib_variants)} sub-IB variant(s) not included above "
         "(each is a separate build with its own results, not merged into these numbers): "
@@ -1677,6 +1688,32 @@ def _relval_das_error_lines(labelled_records: list[tuple[str, dict]], cap: int =
                 "these as failed, listed separately here):", *lines]
 
 
+def _relval_dashboard_failed(record: dict) -> int:
+    """Failed RelVals as the IB dashboard counts them: real failures plus DAS errors."""
+    return (record.get("failed_relvals") or 0) + (record.get("das_error_relvals") or 0)
+
+
+def _das_error_workflow_ids(records: list[dict]) -> list[str]:
+    """Distinct DAS-error workflow ids of these IBs, in workflow order."""
+    targets = [{"tag": r["tag"], "arch": r["arch"]} for r in records if r.get("das_error_relvals")]
+    if not targets:
+        return []
+    try:
+        driver = get_driver()
+        try:
+            with driver.session() as session:
+                ids = {row["workflow_id"] for row in session.run(
+                    "UNWIND $targets AS t MATCH (ib:IB {tag:t.tag, arch:t.arch})-[:RAN_RELVAL]->"
+                    "(relval:RelVal {status:'DAS_ERROR'}) RETURN DISTINCT relval.workflow_id AS workflow_id",
+                    targets=targets)}
+        finally:
+            driver.close()
+    except Exception as exc:  # the headline still works without the ids
+        print(f"WARNING: could not list DAS-error RelVals: {exc}")
+        return []
+    return sorted((wf for wf in ids if wf), key=lambda wf: (float(wf) if wf.replace(".", "", 1).isdigit() else 1e12, wf))
+
+
 def _relval_archs_without_results(tags: set[str], arch: str | None = None) -> list[tuple[str, str]]:
     """(tag, arch) of these exact IBs that have a build but no RelVal record (not run or not
     imported yet) -- _relval_scope_records drops them, so a count silently left them out
@@ -1709,28 +1746,41 @@ def _relval_scope_summary(records: list[dict], heading: str, sub_ib_variants: li
     known_error = sum(record.get("known_error_relvals") or 0 for record in records)
     known_error_note = f", {known_error:,} known error" if known_error else ""
     das_error = sum(record.get("das_error_relvals") or 0 for record in records)
+    # the IB dashboard counts a DAS error as failed (red), so the counts start from its number
+    dashboard_failed = [_relval_dashboard_failed(record) for record in records]
+    # Status emoji follow the IB dashboard: red for failed (DAS errors included),
+    # orange for known errors only, green for clean.
+    headline_marker = "🔴" if any(dashboard_failed) else ("🟠" if known_error else "🟢")
     if das_error:
-        known_error_note += f", {das_error:,} DAS error (input files not found, nothing ran; the IB dashboard counts these as failed)"
-    # Status emoji mirror the real CMSDT dashboard's own red/orange/green
-    # convention (confirmed against a real dashboard screenshot, 2026-09-21)
-    # so a shifter can tell build health apart at a glance in a plain-text
-    # chat reply, not just from the numbers -- red for a genuine failure,
-    # orange for known_error-only (excluded from the failing count but still
-    # worth a shifter's attention), green for clean.
-    headline_marker = "🔴" if failed else ("🟠" if known_error or das_error else "🟢")
+        ids = _das_error_workflow_ids(records)
+        named = ", ".join(f"`{wf}`" for wf in ids[:3]) + (f" (+{len(ids) - 3} more)" if len(ids) > 3 else "")
+        # the dashboard shows one number per architecture: when they are all equal, give that number
+        per_arch = {((r["failed_relvals"] or 0), (r.get("das_error_relvals") or 0)) for r in records}
+        if len(records) > 1 and len(per_arch) == 1:
+            arch_failed, arch_das = next(iter(per_arch))
+            count = f"**{dashboard_failed[0]:,} failing on the IB dashboard on each architecture**"
+            why = ("all DAS errors" if not arch_failed
+                   else f"on each: **{arch_failed:,}** real failure(s) and {arch_das:,} DAS error(s)")
+        else:
+            count = f"**{sum(dashboard_failed):,} failing on the IB dashboard**"
+            why = "all DAS errors" if not failed else f"**{failed:,}** real failure(s) and {das_error:,} DAS error(s)"
+        headline = (f"{headline_marker} {heading}: {count}, {why} ({named + ': ' if named else ''}input files not "
+                    f"found in DAS, nothing ran), across **{total:,}** RelVal record(s) ({passed:,} passed{known_error_note}).")
+    else:
+        headline = (f"{headline_marker} {heading}: **{failed:,} failing RelVal(s)** across **{total:,}** RelVal record(s) "
+                    f"({passed:,} passed{known_error_note}).")
     lines = [
-        f"{headline_marker} {heading}: **{failed:,} failing RelVal(s)** across **{total:,}** RelVal record(s) "
-        f"({passed:,} passed{known_error_note}).",
+        headline,
         "",
-        "| IB | Architecture | Failing | Known errors | Passed | Total |",
-        "| --- | --- | ---: | ---: | ---: | ---: |",
+        "| IB | Architecture | Failing | DAS errors | Known errors | Passed | Total |",
+        "| --- | --- | ---: | ---: | ---: | ---: | ---: |",
     ]
     lines.extend(
         f"| `{record['tag']}` | `{record['arch']}` | "
-        f"{'🔴' if record['failed_relvals'] else ('🟠' if record.get('known_error_relvals') or record.get('das_error_relvals') else '🟢')} "
-        f"{record['failed_relvals'] or 0:,} | {record.get('known_error_relvals') or 0:,} | "
+        f"{'🔴' if shown else ('🟠' if record.get('known_error_relvals') else '🟢')} {shown:,} | "
+        f"{record.get('das_error_relvals') or 0:,} | {record.get('known_error_relvals') or 0:,} | "
         f"{record['passed_relvals'] or 0:,} | {record['relval_total'] or 0:,} |"
-        for record in records
+        for record, shown in zip(records, dashboard_failed)
     )
     # Name the actual failing workflow(s) -- with their exit code, the exact
     # information a shifter needs to triage -- instead of leaving a shifter
@@ -1789,22 +1839,24 @@ def _relval_arch_scoped_ib_breakdown(tag: str, selected_arch: str, primary_recor
         ]
         if sub_scoped:
             rows.append((f"{sub_tag} (`{variant}`)", sub_scoped[0]))
-    failing_ib_count = sum(1 for _, record in rows if record["failed_relvals"] or 0)
+    failing_ib_count = sum(1 for _, record in rows if _relval_dashboard_failed(record))
+    das_only = sum(1 for _, record in rows if record.get("das_error_relvals") and not record["failed_relvals"])
+    das_note = f" ({das_only} of them only DAS errors: input files not found in DAS, nothing ran)" if das_only else ""
     lines = [
         f"RelVal results on `{selected_arch}` across `{tag}` and its sub-IB variants: "
-        f"**{failing_ib_count} of {len(rows)} IB(s)** have at least one failing RelVal.",
+        f"**{failing_ib_count} of {len(rows)} IB(s)** have at least one failing RelVal on the IB dashboard{das_note}.",
         "",
-        "| IB | Failing | Known errors | Passed | Total |",
-        "| --- | ---: | ---: | ---: | ---: |",
+        "| IB | Failing | DAS errors | Known errors | Passed | Total |",
+        "| --- | ---: | ---: | ---: | ---: | ---: |",
     ]
     exit_code_names: dict[int, str] | None = None
     failing_lines: list[str] = []
     for label, record in rows:
-        marker = "🔴" if record["failed_relvals"] else (
-            "🟠" if record.get("known_error_relvals") or record.get("das_error_relvals") else "🟢")
+        shown = _relval_dashboard_failed(record)
+        marker = "🔴" if shown else ("🟠" if record.get("known_error_relvals") else "🟢")
         lines.append(
-            f"| {label} | {marker} {record['failed_relvals'] or 0:,} | {record.get('known_error_relvals') or 0:,} | "
-            f"{record['passed_relvals'] or 0:,} | {record['relval_total'] or 0:,} |"
+            f"| {label} | {marker} {shown:,} | {record.get('das_error_relvals') or 0:,} | "
+            f"{record.get('known_error_relvals') or 0:,} | {record['passed_relvals'] or 0:,} | {record['relval_total'] or 0:,} |"
         )
         line, exit_code_names = _relval_failing_workflow_line(record, exit_code_names, label=label)
         if line:
