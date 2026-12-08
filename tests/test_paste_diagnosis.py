@@ -167,3 +167,78 @@ class OtherMessageTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+MTD_PASTE = """----- Begin Fatal Exception 07-Dec-2026 02:14:33 CET-----------------------
+An exception of category 'ProductNotFound' occurred while
+   [0] Processing  Event run: 1 lumi: 1 event: 1 stream: 0
+   [2] Prefetching for module MtdTracksValidation/'mtdTracksValidation'
+Exception Message:
+Principal::getByToken: Found zero products matching all criteria
+Looking for type: std::vector<io_v1::MtdSimLayerCluster>
+Looking for module label: mix
+Looking for productInstanceName: MergedMtdTruthLC
+----- End Fatal Exception -------------------------------------------------"""
+
+
+class _FakeSession:
+    """Answers find_fix_history's queries: no recorded builds except the first one, the given PR rows, no Issues."""
+    def __init__(self, prs, recorded):
+        self.prs, self.recorded = prs, recorded
+
+    def run(self, query, **_):
+        class _Result(list):
+            def single(self):
+                return self[0]
+        if "RelValException" in query or "logProblemText" in query:
+            return _Result([{"tags": self.recorded}])
+        if "MATCH (p:PR" in query and "WHERE any(" in query:
+            return _Result(self.prs)
+        if "count(DISTINCT p)" in query:
+            return _Result([{"n": 0}])
+        return _Result([])
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        return False
+
+
+class ProductNotFoundTests(unittest.TestCase):
+    """A missing product: a PR named after the module that asked for it is not "this problem"; label and class are one name;
+    a backup PR's date is in github_created_at."""
+
+    def test_the_missing_product_is_the_most_specific_name_and_label_and_class_are_one(self):
+        facts = pd.parse_fatal_paste(MTD_PASTE)
+        self.assertEqual((facts["product_type"], facts["product_instance"]), ("MtdSimLayerCluster", "MergedMtdTruthLC"))
+        self.assertEqual(pd._specific_terms(facts), ["MtdSimLayerCluster", "MergedMtdTruthLC", "mtdTracksValidation"])
+
+    def test_container_types_give_their_content_class(self):
+        self.assertEqual(pd._product_name("Looking for type: edmNew::DetSetVector<SiPixelCluster> Looking for"), "SiPixelCluster")
+        self.assertEqual(pd._product_name("Looking for type: edm::TriggerResults Looking for"), "TriggerResults")
+        self.assertIsNone(pd._product_name("no type here"))
+
+    def _fixes(self, facts, pr):
+        driver = type("D", (), {"session": lambda self: _FakeSession([pr], ["CMSSW_20_1_X_2026-12-02-2300"]), "close": lambda self: None})()
+        with patch.object(pd, "get_driver", return_value=driver):
+            return pd.find_fix_history(facts)["fixes"]
+
+    def test_a_pr_titled_after_the_module_only_is_not_this_problem(self):
+        pr = {"number": 49744, "title": "Adding track path length resolution plots to MtdTracksValidation", "body": "", "created_at": None,
+              "merged_at": "2026-01-12T18:46:28Z"}
+        self.assertEqual(self._fixes(pd.parse_fatal_paste(MTD_PASTE), pr), [])
+
+    def test_a_pr_merged_long_before_the_error_appeared_is_not_its_fix_even_without_created_at(self):
+        facts = {"parameter": "deleteAfterCopy", "module_class": "MEtoEDMConverter", "module_label": None, "record": None, "plugin": None}
+        old = {"number": 40000, "title": "remove deleteAfterCopy from MEtoEDMConverter", "body": "", "created_at": None, "merged_at": "2026-01-12T18:46:28Z"}
+        self.assertEqual(self._fixes(facts, old), [])
+        recent = {**old, "merged_at": "2026-11-30T10:00:00Z"}
+        self.assertEqual([f["number"] for f in self._fixes(facts, recent)], [40000])
+
+    def test_an_issue_titled_after_the_module_says_which_name_and_that_it_may_differ(self):
+        history = {"terms": ["externalLHEProducer"], "fixes": [], "origins": [], "recorded": [], "candidates": [],
+                   "issues": [{"number": 52354, "title": "Memory problem in ExternalLHEProducer XML file reading", "state": "open", "author": "x"}]}
+        with patch.object(pd, "find_fix_history", return_value=history):
+            text = pd.diagnosis_answer(PASTE)["text"]
+        self.assertIn("**An Issue names `externalLHEProducer` from your error, it may be a different problem:** **Issue #52354**", text)

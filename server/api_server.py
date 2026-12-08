@@ -48,7 +48,7 @@ from server.cmssw_source import check_names, source_excerpts, source_version  # 
 from server.paste_diagnosis import diagnosis_answer  # noqa: E402
 from server.github_ask import github_named_ask_answer  # noqa: E402
 from server.sample_questions import help_markdown as sample_help_markdown, next_suggestions, sample_groups, PASTE_HINT  # noqa: E402
-from server.pr_cause import cause_answer as pr_cause_answer, cause_hint as pr_cause_hint, files_answer as pr_cause_files_answer  # noqa: E402
+from server.pr_cause import answered_paste as pr_cause_answered_paste, cause_answer as pr_cause_answer, cause_hint as pr_cause_hint, files_answer as pr_cause_files_answer  # noqa: E402
 from server.question_catalog import KNOWN_QUESTIONS  # noqa: E402
 from server import test_log_ingest  # noqa: E402
 from graph.analytics import _github_data_reach, default_ib, neighbour_build, newest_complete_primary, partial_builds, pr_files, pr_origin, relval_counts  # noqa: E402
@@ -1042,7 +1042,11 @@ def _chat_response(session_id: str, original_question: str, answer: str,
         pending_turn[:] = [session_id, citations]
     _session_questions.setdefault(session_id, []).append(original_question)
     del _session_questions[session_id][:-50]
-    if route in ("deterministic:relval_exception_message", "deterministic:test_log_problem", "deterministic:error_line_github") or _is_pasted_log(original_question):
+    cause_paste = pr_cause_answered_paste.get(session_id) if route in ("deterministic:pr_cause", "deterministic:pr_cause_files") else None
+    if cause_paste:
+        # "which PR caused it?" about the pasted error: "is it reported?" next is still about it (only that paste, never an older one)
+        _session_pastes[session_id] = cause_paste
+    elif route in ("deterministic:relval_exception_message", "deterministic:test_log_problem", "deterministic:error_line_github") or _is_pasted_log(original_question):
         _session_pastes[session_id] = original_question
     elif route not in _SESSION_PASTE_KEEP_ROUTES:
         _session_pastes.pop(session_id, None)
