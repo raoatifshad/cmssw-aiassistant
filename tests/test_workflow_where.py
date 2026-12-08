@@ -6,7 +6,8 @@ import unittest
 from unittest.mock import MagicMock, patch
 
 from build_graph import relval_status
-from server.api_server import _relval_scope_summary, _release_extreme_answer, _workflow_where_failing_answer
+from server.api_server import (_relval_arch_scoped_ib_breakdown, _relval_scope_summary, _release_extreme_answer,
+                               _sub_ib_variant_note, _workflow_where_failing_answer)
 
 
 class RelvalStatusTests(unittest.TestCase):
@@ -18,15 +19,84 @@ class RelvalStatusTests(unittest.TestCase):
         self.assertEqual(relval_status([]), "PASSED")
 
     @patch("server.api_server.get_driver")
-    def test_summary_counts_das_errors_separately(self, get_driver):
+    def test_summary_counts_das_errors_as_the_dashboard_does(self, get_driver):
         get_driver.return_value.session.return_value.__enter__.return_value.run.return_value = [
             {"workflow_id": "38551.85"}]
         record = {"tag": "CMSSW_20_1_X_2026-10-12-1100", "arch": "el9_amd64_gcc14", "relval_total": 951,
                   "failed_relvals": 0, "passed_relvals": 950, "known_error_relvals": 0, "das_error_relvals": 1}
         answer = _relval_scope_summary([record], "RelVals")
-        self.assertTrue(answer.startswith("🟠"))  # not green: one workflow could not run
-        self.assertIn("950 passed, 1 DAS error (input files not found, nothing ran; the IB dashboard counts these as failed)", answer)
+        self.assertTrue(answer.startswith("🔴"))  # red, as on the IB dashboard
+        self.assertIn("**1 failing on the IB dashboard**, all DAS errors (`38551.85`: input files not found in DAS, "
+                      "nothing ran), across **951** RelVal record(s) (950 passed).", answer)
+        self.assertIn("| Failing | DAS errors | Known errors |", answer)
+        self.assertIn("| `el9_amd64_gcc14` | 🔴 1 | 1 | 0 | 950 | 951 |", answer)
         self.assertIn("1 DAS error(s): `38551.85`", answer)
+
+    @patch("server.api_server.get_driver")
+    def test_summary_says_each_architecture_and_real_failures(self, get_driver):
+        get_driver.return_value.session.return_value.__enter__.return_value.run.return_value = [
+            {"workflow_id": "38551.85"}]
+        base = {"tag": "CMSSW_20_1_X_2026-12-07-2300", "relval_total": 965, "passed_relvals": 964,
+                "known_error_relvals": 0, "das_error_relvals": 1, "failed_relvals": 0}
+        records = [dict(base, arch="el8_amd64_gcc14"), dict(base, arch="el9_amd64_gcc14")]
+        with patch("server.api_server._relval_failing_workflow_line", return_value=(None, {})):
+            answer = _relval_scope_summary(records, "RelVals")
+            self.assertIn("**1 failing on the IB dashboard on each architecture**, all DAS errors", answer)
+            records[1] = dict(base, arch="el9_amd64_gcc14", failed_relvals=2, passed_relvals=962)
+            answer = _relval_scope_summary(records, "RelVals")
+        self.assertIn("**4 failing on the IB dashboard**, **2** real failure(s) and 2 DAS error(s)", answer)
+        self.assertIn("| `el9_amd64_gcc14` | 🔴 3 | 1 | 0 | 962 | 965 |", answer)
+
+    @patch("server.api_server.get_driver")
+    def test_summary_gives_per_architecture_numbers_when_equal(self, get_driver):
+        get_driver.return_value.session.return_value.__enter__.return_value.run.return_value = [
+            {"workflow_id": "38551.85"}]
+        base = {"tag": "CMSSW_20_1_X_2026-12-07-1100", "relval_total": 965, "passed_relvals": 962,
+                "known_error_relvals": 0, "das_error_relvals": 1, "failed_relvals": 2}
+        records = [dict(base, arch="el8_amd64_gcc14"), dict(base, arch="el9_amd64_gcc14")]
+        with patch("server.api_server._relval_failing_workflow_line", return_value=(None, {})):
+            answer = _relval_scope_summary(records, "RelVals")
+        self.assertIn("**3 failing on the IB dashboard on each architecture**, on each: **2** real failure(s) "
+                      "and 1 DAS error(s) (`38551.85`: input files not found in DAS, nothing ran)", answer)
+
+    def test_summary_without_das_errors_is_unchanged(self):
+        record = {"tag": "CMSSW_20_1_X_2026-10-12-1100", "arch": "el9_amd64_gcc14", "relval_total": 950,
+                  "failed_relvals": 0, "passed_relvals": 950, "known_error_relvals": 0, "das_error_relvals": 0}
+        with patch("server.api_server._relval_archs_without_results", return_value=[]):
+            answer = _relval_scope_summary([record], "RelVals")
+        self.assertTrue(answer.startswith("🟢 RelVals: **0 failing RelVal(s)** across **950** RelVal record(s) (950 passed)."))
+
+    @patch("server.api_server.get_driver")
+    def test_sub_ib_note_counts_das_errors_as_failed(self, get_driver):
+        run = get_driver.return_value.session.return_value.__enter__.return_value.run
+        run.side_effect = [[{"variant": "DBG", "n": 965}, {"variant": "CLANG", "n": 1}], []]
+        note = _sub_ib_variant_note("CMSSW_20_1_X_2026-12-07-2300", ["CLANG", "DBG"])
+        self.assertIn("'DAS_ERROR'", run.call_args_list[0][0][0])
+        self.assertIn("on the IB dashboard (DAS errors included): **966** -- `DBG` 965, `CLANG` 1.", note)
+        self.assertNotIn("Still running", note)
+
+    @patch("server.api_server.get_driver")
+    def test_sub_ib_note_says_which_are_still_running(self, get_driver):
+        run = get_driver.return_value.session.return_value.__enter__.return_value.run
+        run.side_effect = [[{"variant": "ASAN", "n": 4}, {"variant": "UBSAN", "n": 1}],
+                           [{"variant": "ASAN", "archs": ["el9_amd64_gcc15", "el9_amd64_gcc14"]},
+                            {"variant": "UBSAN", "archs": ["el9_amd64_gcc14"]}]]
+        note = _sub_ib_variant_note("CMSSW_20_1_X_2026-12-07-2300", ["ASAN", "UBSAN"])
+        self.assertIn("relvals_done = false", run.call_args_list[1][0][0])
+        self.assertIn("⏳ Still running (shown with * on the IB dashboard), so their counts are only so far: "
+                      "`ASAN` on `el9_amd64_gcc14`, `el9_amd64_gcc15`; `UBSAN` on `el9_amd64_gcc14`.", note)
+
+    @patch("server.api_server._relval_das_error_lines", return_value=[])
+    @patch("server.api_server._relval_known_error_lines", return_value=[])
+    @patch("server.api_server._relval_failing_workflow_line", return_value=(None, {}))
+    @patch("server.api_server._sub_ib_variant_tags", return_value=[])
+    def test_arch_table_counts_das_errors_as_failed(self, *_):
+        record = {"tag": "CMSSW_20_1_X_2026-12-07-2300", "arch": "el9_amd64_gcc14", "relval_total": 965,
+                  "failed_relvals": 0, "passed_relvals": 964, "known_error_relvals": 0, "das_error_relvals": 1}
+        answer = _relval_arch_scoped_ib_breakdown("CMSSW_20_1_X_2026-12-07-2300", "el9_amd64_gcc14", [record])
+        self.assertIn("**1 of 1 IB(s)** have at least one failing RelVal on the IB dashboard "
+                      "(1 of them only DAS errors: input files not found in DAS, nothing ran).", answer)
+        self.assertIn("| 🔴 1 | 1 | 0 | 964 | 965 |", answer)
 
 
 def _rows(tag, archs, variant="primary", status="DAS_ERROR", exitcode=1, name="HydjetQMinBias_5519GeV+Run4D128_hi"):
