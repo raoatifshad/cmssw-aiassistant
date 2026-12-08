@@ -146,3 +146,125 @@ class FilesAnswerTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class NewWorkflowAndPasteTests(unittest.TestCase):
+    """A paste is matched on its names, not only the generic wording; a workflow new in a build points to the PR that changed
+    the workflow definitions there, as a lead."""
+    _NEW_BAD, _BEFORE = "CMSSW_20_1_X_2026-12-02-2300", "CMSSW_20_1_X_2026-12-02-1100"
+    _DEFINES = {"number": 52278, "title": "Enable special Phase2 PU workflows", "merged_at": "2026-12-02T10:00:00Z", "patch_status": "ok", "tags": [_NEW_BAD],
+                "files": ["src/Configuration/PyReleaseValidation/python/relval_Run4.py", "src/Configuration/Applications/python/Options.py"]}
+    _OTHER = {"number": 52695, "title": "MTD ETL Test Beam geometry", "merged_at": "2026-12-02T09:00:00Z", "patch_status": None, "tags": [_NEW_BAD], "files": []}
+
+    def _ask(self, rows, workflow="38634.99", names=("MtdSimLayerCluster",)):
+        failure = {"first_bad": self._NEW_BAD, "last_good": None, "first_run": True, "still_failing": True, "newest": self._NEW_BAD, "arch": "el9_amd64_gcc14",
+                   "subject": f"workflow `{workflow}` (TTbar_14TeV)", "workflow": workflow, "error": None, "names": list(names), "packages": []}
+        with patch.object(pr_cause, "_workflow_failure", return_value=failure), patch.object(pr_cause, "_window_prs", return_value=(rows, [self._NEW_BAD])), \
+             patch.object(pr_cause, "_previous_build", return_value=self._BEFORE), patch.object(api_server, "_github_export_note", return_value="x"):
+            return pr_cause.cause_answer(f"which PR caused {workflow} to fail?", "pr-cause-new-wf")
+
+    def test_a_new_workflow_points_to_the_pr_that_changed_the_workflow_definitions_as_a_lead(self):
+        answer = self._ask([self._OTHER, self._DEFINES])
+        self.assertIn("is new there", answer)
+        self.assertIn("**Possible lead: PR #52278**", answer)
+        self.assertIn("relval_Run4.py", answer)
+        self.assertNotIn("Most likely", answer)
+        self.assertIn("not proof", answer)
+
+    def test_a_pr_touching_a_file_named_in_the_error_still_comes_first(self):
+        named = {**self._OTHER, "number": 52700, "patch_status": "ok", "files": ["src/SimFastTiming/Producers/MtdSimLayerClusterProducer.cc"]}
+        answer = self._ask([self._DEFINES, named])
+        self.assertIn("**Most likely: PR #52700**", answer)
+        self.assertIn("Also related: PR #52278", answer)
+
+    def test_the_paste_is_matched_on_its_names_not_only_the_generic_wording(self):
+        calls = []
+
+        def run(query, **params):
+            calls.append(params)
+            return [{"wf": "38634.99", "hits": 2, "n": 58}]
+        paste = ("An exception of category 'ProductNotFound' occurred while\nException Message:\nPrincipal::getByToken: Found zero products matching all criteria\n"
+                 "Looking for type: std::vector<io_v1::MtdSimLayerCluster>\nLooking for productInstanceName: MergedMtdTruthLC\n")
+        found = {"first_bad": self._NEW_BAD, "subject": "workflow `38634.99` (TTbar_14TeV)", "workflow": "38634.99", "names": []}
+        with patch.object(pr_cause, "_run", side_effect=run), patch.object(pr_cause, "_workflow_failure", return_value=found) as lookup:
+            result = pr_cause._paste_failure(paste, None)
+        self.assertEqual(lookup.call_args[0][0], "38634.99")
+        self.assertIn("MtdSimLayerCluster", calls[0]["names"])
+        self.assertIn("38634.99", result["subject"])
+
+
+class PasteWithCauseQuestionTests(unittest.TestCase):
+    """The error and "which PR caused this?" in one message get the cause answer."""
+    _LINES = ("Looking for type: std::vector<io_v1::MtdSimLayerCluster>\nLooking for module label: mix\n"
+              "Looking for productInstanceName: MergedMtdTruthLC")
+
+    def test_the_question_on_its_own_line_before_or_after_or_glued_to_the_end(self):
+        for text, ask in ((self._LINES + "\nwhich PR caused this?", "which PR caused this?"),
+                          ("what caused this?\n" + self._LINES, "what caused this?"),
+                          (self._LINES + " which PR caused this?", "which PR caused this?")):
+            paste, found = pr_cause._paste_and_cause_ask(text)
+            self.assertEqual(found, ask)
+            self.assertIn("MergedMtdTruthLC", paste)
+            self.assertNotIn("caused", paste)
+
+    def test_other_questions_and_a_paste_alone_are_not_cause_questions(self):
+        self.assertIsNone(pr_cause._paste_and_cause_ask(self._LINES + "\nhas anyone reported this?"))
+        self.assertIsNone(pr_cause._paste_and_cause_ask(self._LINES))
+        self.assertIsNone(pr_cause._paste_and_cause_ask("which PR caused 38634.99 to fail?"))
+
+    def test_the_answer_traces_the_pasted_error(self):
+        failure = {"first_bad": _BAD, "last_good": _GOOD, "still_failing": True, "newest": _BAD, "arch": "el9_amd64_gcc14",
+                   "subject": "the pasted error (seen in workflow `36434.0` (TTbar_14TeV))", "workflow": "36434.0", "first_run": False,
+                   "error": None, "names": ["BTLBaseRecHitSoAProducer"], "packages": []}
+        with patch.object(pr_cause, "_paste_failure", return_value=failure) as lookup, patch.object(pr_cause, "_subject") as subject, \
+             patch.object(pr_cause, "_window_prs", return_value=(_PRS, [_BAD])), patch.object(api_server, "_github_export_note", return_value="x"):
+            answer = pr_cause.cause_answer(_ERR + "\nwhich PR caused this?", "pr-cause-paste-ask")
+        self.assertIn("BTLBaseRecHitSoAProducer", lookup.call_args[0][0])
+        subject.assert_not_called()
+        self.assertIn("**Most likely: PR #51861**", answer)
+
+    def test_files_of_a_workflow_definition_lead_say_why_not_a_bare_no(self):
+        sid = "pr-cause-defines-files"
+        failure = {"before": "CMSSW_20_1_X_2026-12-02-1100", "workflow": "38634.99", "first_bad": "CMSSW_20_1_X_2026-12-02-2300"}
+        pr_cause._state[sid] = {"top": 52278, "failure": failure, "names": ["MtdSimLayerCluster"], "packages": [], "candidates": [52278]}
+        api_server._turn_memory[sid] = {"question": "which PR caused this?", "answer": "...", "route": "deterministic:pr_cause"}
+        row = {"title": "Enable special Phase2 PU workflows", "patch_status": "ok", "changed": 2,
+               "files": ["src/Configuration/PyReleaseValidation/python/relval_Run4.py", "src/Configuration/Applications/python/Options.py"]}
+        with patch.object(pr_cause, "_run", return_value=[row]):
+            answer = pr_cause.files_answer("what code did that PR touch?", sid)
+        self.assertIn("It changed the RelVal workflow definitions (`Configuration/PyReleaseValidation/python/relval_Run4.py`)", answer)
+        self.assertIn("first ran in the build it entered", answer)
+        self.assertNotIn("**No:**", answer)
+
+
+class SessionPasteAfterCauseTests(unittest.TestCase):
+    """paste -> "which PR caused it?" -> "is it reported?": the paste is kept only when the cause answer was about it."""
+
+    def setUp(self):
+        self.sid = "pr-cause-session-paste"
+        api_server._session_pastes[self.sid] = "the old paste"
+
+    def tearDown(self):
+        api_server._session_pastes.pop(self.sid, None)
+        pr_cause.answered_paste.pop(self.sid, None)
+
+    def _answer(self, route, question="which PR caused it?"):
+        with patch.object(api_server, "_store_chat_turns"):
+            api_server._chat_response(self.sid, question, "answer", route)
+
+    def test_a_cause_answer_about_the_paste_keeps_that_paste(self):
+        pr_cause.answered_paste[self.sid] = "the pasted error"
+        self._answer("deterministic:pr_cause")
+        self.assertEqual(api_server._session_pastes[self.sid], "the pasted error")
+        self._answer("deterministic:pr_cause_files", "what code did that PR touch?")
+        self.assertEqual(api_server._session_pastes[self.sid], "the pasted error")
+
+    def test_a_cause_answer_about_a_workflow_drops_an_older_paste(self):
+        pr_cause.answered_paste[self.sid] = None
+        self._answer("deterministic:pr_cause", "which PR caused 36434.0 to fail?")
+        self.assertNotIn(self.sid, api_server._session_pastes)
+
+    def test_the_paste_failure_carries_the_paste(self):
+        with patch.object(pr_cause, "_run", return_value=[]):
+            failure = pr_cause._paste_failure("Looking for type: std::vector<io_v1::MtdSimLayerCluster>\nproductInstanceName: MergedMtdTruthLC", None)
+        self.assertIn("MergedMtdTruthLC", failure["paste"])

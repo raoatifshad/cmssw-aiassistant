@@ -34,10 +34,12 @@ _STOP = {"exception", "category", "framework", "module", "producer", "edproducer
          "configuration", "edanalyzer", "edfilter", "stream", "global", "oneapi", "alpaka", "serialsync", "cudaasync", "rocmasync",
          # framework words in every exception's context lines: they would match FWCore files of any PR (found 2026-11-12)
          "eventprocessor", "eventprincipal", "principal", "getbytoken", "getbylabel", "esproducer", "edfilter", "outputmodule", "pathstatus",
-         "triggerresults", "constructing", "beginjob", "beginrun", "endjob", "endrun", "lumiblock", "luminosityblock", "statusinfo", "modulecallingcontext"}
+         "triggerresults", "trytocontinue", "constructing", "beginjob", "beginrun", "endjob", "endrun", "lumiblock", "luminosityblock", "statusinfo", "modulecallingcontext"}
 
 # session -> {"top": PR number or None, "names": [...], "package": str|None, "subject": str, "candidates": [numbers]}
 _state: dict[str, dict] = {}
+# session -> the pasted error the last cause answer was about (None: about a workflow or package); api_server keeps it as the session paste
+answered_paste: dict[str, str | None] = {}
 
 
 def _api():
@@ -193,15 +195,28 @@ def _paste_failure(paste: str, arch: str | None) -> dict | None:
     message = terms.get("exact") or ""
     names = error_names(paste, terms.get("category")) or [n for n in (terms.get("names") or []) if len(n) >= 6][:6]
     if message:
-        rows = _run("MATCH (e:RelValException) WHERE e.message CONTAINS $m RETURN e.workflow_id AS wf, count(*) AS n ORDER BY n DESC LIMIT 1",
-                    m=message[:150])
+        # the wording alone ("Found zero products matching all criteria") is in every ProductNotFound: the workflow whose stored
+        # message also has most of the paste's names
+        rows = _run("MATCH (e:RelValException) WHERE e.message CONTAINS $m "
+                    "WITH e, size([n IN $names WHERE e.message CONTAINS n]) AS hits WHERE hits > 0 OR size($names) = 0 "
+                    "RETURN e.workflow_id AS wf, max(hits) AS hits, count(*) AS n ORDER BY hits DESC, n DESC LIMIT 1",
+                    m=message[:150], names=names)
         if rows and rows[0]["wf"]:
             found = _workflow_failure(rows[0]["wf"], arch)
             if found and not found.get("not_failing"):
-                return {**found, "names": names or found["names"], "subject": f"the pasted error (seen in {found['subject']})"}
+                return {**found, "names": names or found["names"], "subject": f"the pasted error (seen in {found['subject']})", "paste": paste}
+    if len(names) >= 2:
+        # no stored wording to match (only part of the message pasted): two of its specific names in one stored message
+        rows = _run("MATCH (e:RelValException) WHERE e.message IS NOT NULL WITH e, size([n IN $names WHERE e.message CONTAINS n]) AS hits "
+                    "WHERE hits >= 2 RETURN e.workflow_id AS wf, max(hits) AS hits, count(*) AS n ORDER BY hits DESC, n DESC LIMIT 1", names=names)
+        if rows and rows[0]["wf"]:
+            found = _workflow_failure(rows[0]["wf"], arch)
+            if found and not found.get("not_failing"):
+                return {**found, "names": names, "subject": f"the pasted error (its names seen in {found['subject']})", "paste": paste}
     if not names:
         return None
-    return {"subject": "the pasted error", "names": names, "packages": list(dict.fromkeys(_PACKAGE_RE.findall(paste))), "error": None, "no_window": True}
+    return {"subject": "the pasted error", "names": names, "packages": list(dict.fromkeys(_PACKAGE_RE.findall(paste))), "error": None, "no_window": True,
+            "paste": paste}
 
 
 def _recent_prs(days: int = 14) -> tuple[list[dict], list[str]]:
@@ -282,6 +297,10 @@ def _listed_workflows(last: dict) -> list[str]:
     return ids[:6] if len(ids) >= 2 else []
 
 
+# where RelVal workflows are defined: a workflow new in a build was most likely added by a PR changing these
+_WORKFLOW_DEFINITION_RE = re.compile(r"^src/Configuration/PyReleaseValidation/python/(?:relval_\w+|upgradeWorkflowComponents|MatrixInjector|WorkFlowRunner)\.py$")
+
+
 def _rank(failure: dict) -> tuple[list[dict], list[str]]:
     """The PRs merged in the failure's window (or the last 14 days without one), best file match first."""
     if failure.get("no_window"):
@@ -292,9 +311,13 @@ def _rank(failure: dict) -> tuple[list[dict], list[str]]:
         rows, tags = _window_prs(failure["first_bad"], failure.get("last_good") or failure.get("before"))
     names, packages = failure.get("names") or [], failure.get("packages") or []
     ranked = []
+    new_workflow = bool(failure.get("before") and failure.get("workflow"))
     for row in rows:
         known = row.get("patch_status") == "ok" or bool(row["files"])
-        ranked.append({**row, "known": known, **_match(row["files"], row["title"] or "", names, packages, failure.get("package_weight", 3))})
+        match = _match(row["files"], row["title"] or "", names, packages, failure.get("package_weight", 3))
+        match["defines"] = [f for f in row["files"] if _WORKFLOW_DEFINITION_RE.match(f)] if new_workflow else []
+        match["score"] += 8 * bool(match["defines"])
+        ranked.append({**row, "known": known, **match})
     ranked.sort(key=lambda r: (-r["score"], -(r["number"] or 0)))
     return ranked, tags
 
@@ -332,7 +355,8 @@ def _multi_cause_answer(ids: list[str], arch: str | None, sid: str) -> str | Non
             lines.append(f"  Error: `{first['error'].get('category') or 'exception'}`: {first['error']['message'][:160]}")
         top = group["top"]
         if top:
-            label = "Possible match" if not first.get("last_good") and not first.get("before") else "Most likely"
+            label = ("Possible match" if not first.get("last_good") and not first.get("before")
+                     else "Possible lead" if _only_defines(top) else "Most likely")
             lines.append(f"  **{label}: PR #{top['number']}** - {top['title']} (merged {str(top.get('merged_at') or '')[:10]}): {_evidence(top)}")
         else:
             lines.append(f"  **No clear candidate:** none of the {len(group['ranked'])} PR(s) merged in that window touched a file named in its error.")
@@ -345,20 +369,42 @@ def _multi_cause_answer(ids: list[str], arch: str | None, sid: str) -> str | Non
     return "\n".join(lines)
 
 
+def _paste_and_cause_ask(question: str) -> tuple[str, str] | None:
+    """(error, ask) for an error pasted with "which PR caused this?" on its own first or last line, or glued to its end.
+    Without this, such a message goes to the plain PR text search."""
+    lines = [line for line in question.strip().splitlines() if line.strip()]
+    if len(lines) < 2:
+        return None
+    for i in (-1, 0):
+        line = lines[i].strip()
+        found = CAUSE_RE.search(line)
+        # the line is the question when it starts with it ("so which PR caused this?"), not error text that ends with it
+        if found and found.start() < 25 and len(line) <= 160 and not _api()._LOG_TEXT_RE.search(line):
+            return "\n".join(lines[:-1] if i == -1 else lines[1:]), line
+    glued = CAUSE_RE.search(lines[-1])
+    if glued and glued.start() >= 25:
+        return "\n".join(lines[:-1] + [lines[-1][:glued.start()]]), lines[-1][glued.start():]
+    return None
+
+
 def cause_answer(question: str, sid: str) -> str | None:
     """'which PR caused it?' about a workflow, a unit-test package, a pasted error, or the subject of the previous answer."""
-    if "\n" in question.strip() or not CAUSE_RE.search(question):
+    pasted = _paste_and_cause_ask(question) if "\n" in question.strip() else None
+    if pasted:
+        question = pasted[1]
+    elif "\n" in question.strip() or not CAUSE_RE.search(question):
         return None
     s = _api()
     if s.IB_TAG_RE.search(question) and not s._WORKFLOW_ID_RE.search(s.IB_TAG_RE.sub(" ", question)) and not _PACKAGE_RE.search(question):
         return None  # "which PR broke CMSSW_..._X_...?" has its own rule (the build's merged PRs)
     try:
-        failure = _subject(question, sid)
+        failure = _paste_failure(pasted[0], s._requested_ib_arch(question) or _arch_word(question)) if pasted else _subject(question, sid)
     except Exception as exc:
         print(f"WARNING: failure lookup for the cause question failed: {exc}")
         return None
     if not failure:
         return None
+    answered_paste[sid] = failure.get("paste")
     if failure.get("multi"):
         try:
             return _multi_cause_answer(failure["multi"], failure.get("arch"), sid)
@@ -405,7 +451,8 @@ def cause_answer(question: str, sid: str) -> str | None:
     lines.append("")
     if top:
         evidence = _evidence(top)
-        lines.append(f"**{'Possible match, the real start is older than our data' if old_start else 'Most likely'}: PR #{top['number']}** - {top['title']} (merged {str(top.get('merged_at') or '')[:10]}): {evidence}")
+        label = "Possible match, the real start is older than our data" if old_start else "Possible lead" if _only_defines(top) else "Most likely"
+        lines.append(f"**{label}: PR #{top['number']}** - {top['title']} (merged {str(top.get('merged_at') or '')[:10]}): {evidence}")
         others = [r for r in ranked[1:] if r["score"] > 0]
         for other in others[:3]:
             lines.append(f"- Also related: PR #{other['number']} - {other['title']}: {_evidence(other)}")
@@ -424,6 +471,12 @@ def cause_answer(question: str, sid: str) -> str | None:
     return "\n".join(lines)
 
 
+def _only_defines(row: dict) -> bool:
+    """Its only link is a change to the workflow definitions: a lead, not "most likely" (shared files like
+    upgradeWorkflowComponents.py are changed by PRs about other workflows too)."""
+    return bool(row.get("defines")) and not row["named"] and not row["in_package"]
+
+
 def _evidence(row: dict) -> str:
     parts = []
     if row["named"]:
@@ -432,6 +485,9 @@ def _evidence(row: dict) -> str:
         parts.append(f"it changed {files}{more}, named like `{row['named'][0][1]}` in the error")
     if row["in_package"]:
         parts.append(f"{len(row['in_package'])} file(s) in the failing package")
+    if row.get("defines"):
+        parts.append(f"it changed the RelVal workflow definitions ({', '.join(f'`{_short(p)}`' for p in row['defines'][:2])}) in the build where "
+                     "this workflow first ran, so it may have added it")
     if row["in_title"] and not row["named"]:
         parts.append("its title names " + ", ".join(f"`{n}`" for n in row["in_title"][:2]))
     return "; ".join(parts) + "."
@@ -465,8 +521,14 @@ def files_answer(question: str, sid: str) -> str | None:
         return f"PR #{number} - {row['title']}: its files are unknown (the GitHub backup has no readable patch for it, status `{row['patch_status']}`)."
     match = _match(files, row["title"] or "", state.get("names") or [], state.get("packages") or [])
     named = [p for p, _ in match["named"]]
+    failure = state.get("failure") or {}
+    defines = [p for p in files if _WORKFLOW_DEFINITION_RE.match(p)] if failure.get("before") and failure.get("workflow") else []
     lines = [f"**PR #{number} - {row['title']}** touched {len(files)} file(s)" + (f" (GitHub counts {row['changed']})" if row.get("changed") and row["changed"] != len(files) else "") + "."]
-    if _WHERE_RE.search(question) or re.search(r"\b(?:does|did)\s+(?:it|that|this|the)\b[^?]*\b(?:touch|change|modify)", question, re.IGNORECASE):
+    if defines and not named and not match["in_package"]:
+        # the lead was the workflow definitions, not the error's names: say so instead of a bare "No"
+        lines.append(f"It changed the RelVal workflow definitions ({', '.join(f'`{_short(p)}`' for p in defines[:3])}): that is why it is a lead, "
+                     f"since workflow `{failure['workflow']}` first ran in the build it entered. None of its files carries a name from the error.")
+    elif _WHERE_RE.search(question) or re.search(r"\b(?:does|did)\s+(?:it|that|this|the)\b[^?]*\b(?:touch|change|modify)", question, re.IGNORECASE):
         lines.append(("**Yes:** " if named or match["in_package"] else "**No:** ")
                      + (f"{len(named)} of them carry a name from the error ({', '.join(f'`{n}`' for n in dict.fromkeys(n for _, n in match['named']))})."
                         if named else f"{len(match['in_package'])} are in the failing package." if match["in_package"]

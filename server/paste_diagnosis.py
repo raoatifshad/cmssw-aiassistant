@@ -21,6 +21,9 @@ _MODULE_ALT_RE = re.compile(r"\bmodule\s+([A-Za-z_][\w:]*)/'([^']+)'")
 _MESSAGE_RE = re.compile(r"Exception Message:\s*(.+?)(?:-{5}\s*End Fatal Exception|\Z)", re.DOTALL)
 _RECORD_RE = re.compile(r'No "(\w+)" record found')
 _PLUGIN_RE = re.compile(r"Unable to find plugin '([\w:]+)(?:@\w+)?'")
+# ProductNotFound: the missing product is the problem, the module that asked for it only its consumer
+_PRODUCT_TYPE_RE = re.compile(r"Looking for type:\s*(\S+)")
+_PRODUCT_INSTANCE_RE = re.compile(r"Looking for productInstanceName:\s*(\w+)")
 _PARAMETER_RE = re.compile(r"[Pp]arameter (?:is named|named|)\s*:?\s*'([A-Za-z_]\w*)'")
 _FATAL_TIME_RE = re.compile(r"Begin Fatal Exception\s+(\d{2}-[A-Za-z]{3}-\d{4} \d{2}:\d{2}:\d{2})")
 _LOG_TIME_RE = re.compile(r"(\d{2}-[A-Za-z]{3}-\d{4} \d{2}:\d{2}:\d{2})")
@@ -81,6 +84,13 @@ def _parse_time(text: str) -> datetime | None:
         return None
 
 
+def _product_name(message: str) -> str | None:
+    """The innermost class of the missing product: std::vector<io_v1::MtdSimLayerCluster> -> MtdSimLayerCluster."""
+    found = _PRODUCT_TYPE_RE.search(message)
+    names = re.findall(r"(\w+)(?!\w|::)", found.group(1)) if found else []
+    return names[-1] if names else None
+
+
 def parse_fatal_paste(paste: str) -> dict | None:
     """The facts a CMSSW fatal exception paste states. None when it is not one."""
     category = _CATEGORY_RE.search(paste)
@@ -120,6 +130,8 @@ def parse_fatal_paste(paste: str) -> dict | None:
         "parameter": parameter.group(1) if parameter else None,
         "record": (_RECORD_RE.search(message) or [None, None])[1],
         "plugin": (_PLUGIN_RE.search(message) or [None, None])[1],
+        "product_type": _product_name(message),
+        "product_instance": (_PRODUCT_INSTANCE_RE.search(message) or [None, None])[1],
         "phase": phase,
         "family": family,
         "timeout": int(timeout.group(1)) if timeout else None,
@@ -133,8 +145,14 @@ def parse_fatal_paste(paste: str) -> dict | None:
 def _specific_terms(facts: dict) -> list[str]:
     """Names from the paste that identify this problem, most specific first."""
     terms = [facts.get("parameter"), facts.get("record"), (facts.get("plugin") or "").split("::")[-1] or None,
+             facts.get("product_type"), facts.get("product_instance"),
              facts.get("module_label"), (facts.get("module_class") or "").split("::")[-1] or None]
-    return [t for t in dict.fromkeys(terms) if t and len(t) >= 6 and t.lower() not in _COMMON_WORDS]
+    # a module's label and class often differ only in case: one name, not two
+    unique = {}
+    for t in terms:
+        if t and len(t) >= 6 and t.lower() not in _COMMON_WORDS:
+            unique.setdefault(t.lower(), t)
+    return list(unique.values())
 
 
 def _cet(iso: str | None) -> str | None:
@@ -157,7 +175,7 @@ def _tag_time(tag: str) -> datetime | None:
 
 
 _PR_FIELDS = ("p.number AS number, p.title AS title, coalesce(p.github_state, p.state) AS state, p.merged_at AS merged_at, "
-              "p.created_at AS created_at, p.release AS release, p.body AS body, p.labels AS labels, p.changed_files AS changed_files, "
+              "coalesce(p.created_at, p.github_created_at) AS created_at, p.release AS release, p.body AS body, p.labels AS labels, p.changed_files AS changed_files, "
               "p.patch_status AS patch_status, p.fetched_via AS fetched_via, p.source_id AS source_id, "
               "head([(p)-[:AUTHORED_BY]->(a) | a.name]) AS author, "
               "[(p)-[:TOUCHED_FILE]->(f) | f.path][..12] AS files, "
@@ -219,11 +237,12 @@ def find_fix_history(facts: dict) -> dict:
                 # the most specific name in the title and a second name from the paste in the title or description
                 row["named"] = in_title
                 row["exact"] = bool(in_title) and terms[0].lower() in title and len(in_text) >= 2
-                if row["exact"] and first_recorded and row.get("created_at"):
+                when = row.get("created_at") or row.get("merged_at")  # PRs from the GitHub backup only have github_created_at
+                if row["exact"] and first_recorded and when:
                     # a PR opened long before the error first appeared is not about this occurrence
                     tag_time = _tag_time(first_recorded)
                     try:
-                        opened = datetime.fromisoformat(row["created_at"].replace("Z", "+00:00"))
+                        opened = datetime.fromisoformat(when.replace("Z", "+00:00"))
                         if opened.tzinfo is None:
                             opened = opened.replace(tzinfo=timezone.utc)
                         row["exact"] = not tag_time or (tag_time - opened).days < 60
@@ -446,8 +465,10 @@ def diagnosis_answer(paste: str, github_note: str = "") -> dict | None:
                          + (f"merged {_cet(other['merged_at'])}" if other.get("merged_at") else f"state `{other.get('state') or 'unknown'}`") + ")")
     elif history["issues"]:
         issue = history["issues"][0]
-        lines.append(f"**An Issue names it:** **Issue #{issue['number']}** - {issue['title']} (state `{issue['state']}`"
-                     + (f", opened by `{issue['author']}`" if issue.get("author") else "") + "). No PR found that names it in its title.")
+        # a title sharing only the module's name may be about a different problem
+        name = next((t for t in history.get("terms") or [] if t.lower() in issue["title"].lower()), None)
+        lines.append(f"**An Issue names {f'`{name}`' if name else 'it'} from your error, it may be a different problem:** **Issue #{issue['number']}** - {issue['title']} (state `{issue['state']}`"
+                     + (f", opened by `{issue['author']}`" if issue.get("author") else "") + "). No PR found that names this problem in its title.")
     else:
         lines.append("**No PR or Issue names this problem in its title** in the imported GitHub data. The text matches below may still be worth reading.")
     for issue in history["issues"][:2] if fixes else []:
