@@ -24,6 +24,7 @@ import os
 import argparse
 import re
 import sys
+import time
 from dataclasses import dataclass, field
 
 import httpx
@@ -71,6 +72,12 @@ class Turn:
     # of bug doesn't look broken to a marker scan; it looks like a normal
     # answer, just the wrong one.
     must_not_contain: list[str] = field(default_factory=list)
+    # Regexes (case-insensitive) that must / must not match: for roles, e.g. a PR named as the fix,
+    # and another never named as the cause.
+    expect_regex: list[str] = field(default_factory=list)
+    forbid_regex: list[str] = field(default_factory=list)
+    # Hard limit for this turn's answer time; every turn's time is printed.
+    max_seconds: float | None = None
 
 
 @dataclass
@@ -88,6 +95,27 @@ _NO_RELVAL_DATA_YET = ["No imported RelVal records were found", "No failing RelV
 # but which architecture is ambiguous."
 _RELVAL_ARCH_CHOICE_PENDING = ["are architecture-specific", "Choose a listed architecture"]
 _RELVAL_SCOPE_ALT_OK = _NO_RELVAL_DATA_YET + _RELVAL_ARCH_CHOICE_PENDING
+
+
+MTD_PRODUCT_NOT_FOUND = """----- Begin Fatal Exception 03-Dec-2026 11:03:07 CET-----------------------
+An exception of category 'ProductNotFound' occurred while
+   [0] Processing  Event run: 1 lumi: 1 event: 4 stream: 1
+   [1] Running path 'validation_step11'
+   [2] Calling method for module MtdSimMergedClusterProducer/'mtdSimMergedClusterProducer'
+Exception Message:
+Principal::getByToken: Found zero products matching all criteria
+Looking for type: std::vector<io_v1::MtdSimLayerCluster>
+Looking for module label: mix
+Looking for productInstanceName: MergedMtdTruthLC
+
+   Additional Info:
+      [a] If you wish to continue processing events after a ProductNotFound exception,
+add "TryToContinue = cms.untracked.vstring('ProductNotFound')" to the "options" PSet in the configuration.
+
+----- End Fatal Exception -------------------------------------------------"""
+# PR #52744 is the fix, named as such; PR #52278 only exposed the problem and is never its cause
+_FIXED_BY_52744 = r"(?:fix\w*|solv\w*)[^\n]{0,120}#52744|#52744[^\n]{0,250}(?:\n[^\n]{0,160})?\b(?:fix\w*|solv\w*)"
+_CAUSED_BY_52278 = r"#52278[^\n]{0,60}\b(?:caused|introduced|root cause)\b|\b(?:caused|introduced)\s+by\s+(?:PR\s+)?#52278"
 
 
 def build_scenarios(tag: str, arch: str) -> list[Scenario]:
@@ -275,6 +303,17 @@ def build_scenarios(tag: str, arch: str) -> list[Scenario]:
             Turn("which PR caused workflow 36434.0 to fail?", expect_contains=["Most likely: PR #51861", "BTLBaseRecHitSoAProducer"]),
             Turn("what code did that PR touch?", expect_contains=["PR #51861", "Files matching the error"]),
         ]),
+        # A pasted error that is reported and fixed, then "which code caused this?". Holds as long as the
+        # issue and PRs are in the GitHub data (GitHub items are never pruned).
+        Scenario("pasted error -> reported? -> which code caused it", [
+            Turn(MTD_PRODUCT_NOT_FOUND + "\nis this reported anywhere as issue or PR?",
+                 expect_contains=["#52723", "#52744"], expect_regex=[_FIXED_BY_52744],
+                 forbid_regex=[_CAUSED_BY_52278], max_seconds=150),
+            Turn("which code caused this exception?",
+                 expect_contains=["#52744", "mixData:MergedMtdTruthLC"], expect_regex=[_FIXED_BY_52744],
+                 forbid_regex=[_CAUSED_BY_52278], must_not_contain=["This question needs more time"], max_seconds=150,
+                 known_gap="follow-up investigation plan, steps 3-7: the follow-up does not read the issue and the fix PR's diff yet"),
+        ]),
         Scenario("PR/Issue ask about a named unit test, then 'related to this'", [
             Turn('is there any issue or PR open for "testVolumes crashes"', expect_contains=["#51089", "Open: "]),
             Turn("did you find any issue or PR open related to this", expect_contains=["#51089"], must_not_contain=["Choose a scope"]),
@@ -372,10 +411,19 @@ def run(base_url: str, with_capability_fallback: bool = False, with_answer_verif
         print(f"=== {scenario.name} ===")
         for turn in scenario.turns:
             total_turns += 1
-            resp = client.post("/api/chat", json={"question": turn.question, "session_id": session_id})
+            label_q = turn.question if len(turn.question) < 120 else turn.question[:60] + " ... " + turn.question[-50:]
+            started = time.monotonic()
+            try:
+                resp = client.post("/api/chat", json={"question": turn.question, "session_id": session_id},
+                                   timeout=turn.max_seconds + 30 if turn.max_seconds else client.timeout)
+            except httpx.TimeoutException:
+                failures.append(f"[{scenario.name}] {label_q!r} -> no answer within {time.monotonic() - started:.0f} s")
+                print(f"  FAIL (no answer within {time.monotonic() - started:.0f} s): {label_q!r}")
+                continue
+            seconds = time.monotonic() - started
             if resp.status_code != 200:
-                failures.append(f"[{scenario.name}] {turn.question!r} -> HTTP {resp.status_code}: {resp.text[:200]}")
-                print(f"  FAIL (HTTP {resp.status_code}): {turn.question!r}")
+                failures.append(f"[{scenario.name}] {label_q!r} -> HTTP {resp.status_code}: {resp.text[:200]}")
+                print(f"  FAIL (HTTP {resp.status_code}): {label_q!r}")
                 continue
             answer = resp.json().get("answer", "")
             answer_lower = answer.lower()
@@ -383,25 +431,30 @@ def run(base_url: str, with_capability_fallback: bool = False, with_answer_verif
             forbidden_hit = next((n for n in turn.must_not_contain if n.lower() in answer_lower), None)
             missing = [needle for needle in turn.expect_contains if needle.lower() not in answer_lower]
             alt_hit = any(needle.lower() in answer_lower for needle in turn.alt_ok_contains)
-            ok = hit_marker is None and forbidden_hit is None and (not missing or alt_hit)
+            missing += [f"/{rx}/" for rx in turn.expect_regex if not re.search(rx, answer, re.IGNORECASE)]
+            forbidden_hit = forbidden_hit or next((f"/{rx}/" for rx in turn.forbid_regex if re.search(rx, answer, re.IGNORECASE)), None)
+            too_slow = turn.max_seconds is not None and seconds > turn.max_seconds
+            ok = hit_marker is None and forbidden_hit is None and not too_slow and (not missing or alt_hit)
             if ok:
                 passed += 1
                 label = "ok (no data yet)" if missing and alt_hit else "ok  "
-                print(f"  {label} {turn.question!r}")
+                print(f"  {label} {seconds:5.1f} s  {label_q!r}")
             else:
-                if forbidden_hit:
+                if too_slow:
+                    reason = f"took {seconds:.0f} s, limit {turn.max_seconds:.0f} s"
+                elif forbidden_hit:
                     reason = f"forbidden={forbidden_hit!r}"
                 elif hit_marker:
                     reason = f"marker={hit_marker!r}"
                 else:
                     reason = f"missing={missing!r}"
-                detail = f"[{scenario.name}] {turn.question!r} -> {reason}\n    answer: {answer[:200]!r}"
+                detail = f"[{scenario.name}] {label_q!r} -> {reason} ({seconds:.0f} s)\n    answer: {answer[:200]!r}"
                 if turn.known_gap:
                     known_gaps.append(f"{detail}\n    known gap: {turn.known_gap}")
-                    print(f"  GAP  {turn.question!r} ({reason}) -- {turn.known_gap}")
+                    print(f"  GAP  {seconds:5.1f} s  {label_q!r} ({reason}) -- {turn.known_gap}")
                 else:
                     failures.append(detail)
-                    print(f"  FAIL {turn.question!r} ({reason})")
+                    print(f"  FAIL {seconds:5.1f} s  {label_q!r} ({reason})")
         print()
 
     print("=" * 70)
