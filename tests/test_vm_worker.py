@@ -6,6 +6,7 @@ import importlib.util
 import json
 import os
 import signal
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -238,6 +239,84 @@ class JobTests(unittest.TestCase):
         with patch.object(worker, "git_update"), patch.object(worker, "run", side_effect=fake_run):
             with self.assertRaises(worker.StepFailed):
                 worker.job_exceptions()
+
+
+class GithubTests(unittest.TestCase):
+    """The GitHub backup pushed to /data/github: imported at 04:00, only when latest.txt moved."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        root = Path(self.tmp.name)
+        self.github = root / "github"
+        patcher = patch.multiple(worker, GITHUB=self.github, SOURCES=root / "sources",
+                                 REFRESH_AT=[(0, 30), (12, 30)], CMSREPO_AT=[(0, 30), (12, 30)], GITHUB_AT=[(4, 0)],
+                                 REFRESH_STEPS=["cmsrepo", "github"], TESTLOGS_EVERY=dt.timedelta(minutes=30))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        (root / "sources" / "cmsrepo").mkdir(parents=True)
+
+    def _latest(self, value):
+        self.github.mkdir(parents=True, exist_ok=True)
+        (self.github / "latest.txt").write_text(value)
+
+    def test_due_once_a_day_at_four(self):
+        state = {"cmsrepo": {"tried_at": "2026-12-09T00:30:05"}, "github": {"tried_at": "2026-12-09T04:00:03"},
+                 "testlogs": {"tried_at": "2026-12-09T11:50:00"}}
+        self.assertEqual(worker.due_jobs(state, AT("2026-12-09T12:00:00")), [])
+        self.assertEqual(worker.due_jobs(state, AT("2026-12-10T04:00:00")), ["cmsrepo", "github", "testlogs"])
+
+    def test_no_backup_or_no_latest_txt_imports_nothing(self):
+        with patch.object(worker, "run") as run:
+            self.assertEqual(worker.job_github({}), "no GitHub backup yet")
+            self.github.mkdir(parents=True)
+            self.assertEqual(worker.job_github({}), "GitHub backup not complete yet (no latest.txt)")
+        run.assert_not_called()
+
+    def test_imports_issues_then_patches_only_when_latest_moved(self):
+        state = {}
+        self._latest("1796803528")
+        with patch.object(worker, "run") as run:
+            run.return_value = "52683 PRs/issues and 99000 comment files/patches in the graph, newest update x\n"
+            result = worker.job_github(state)
+            self.assertTrue(result.startswith("imported backup of 2026-12-09 "), result)
+            self.assertTrue(result.endswith(": 52683 PRs/issues and 99000 comment files/patches in the graph, newest update x"))
+            scripts = [c.args[0][1] for c in run.call_args_list]
+            self.assertEqual(scripts, ["ingestion/build_graph.py", "ingestion/ingest_github_patches.py",
+                                       "ingestion/check_github_import.py"])
+            self.assertNotIn("--reconcile", run.call_args_list[0].args[0])
+            run.reset_mock()
+            self.assertTrue(worker.job_github(state).startswith("backup unchanged"))
+            run.assert_not_called()
+            self._latest("1796889928")
+            worker.job_github(state)
+            self.assertEqual(run.call_count, 3)
+
+    def test_a_failed_import_is_tried_again_next_time(self):
+        state = {}
+        self._latest("1796803528")
+        with patch.object(worker, "run", side_effect=worker.StepFailed("exit 1")):
+            with self.assertRaises(worker.StepFailed):
+                worker.job_github(state)
+        self.assertNotIn("imported_latest", state.get("github", {}))
+
+    def test_a_failed_check_is_tried_again_and_says_what_is_missing(self):
+        state = {}
+        self._latest("1796803528")
+        missing = worker.StepFailed("exit 1: check_github_import.py -- not all imported: 2 missing (pr:52746, pr:52761) of 9")
+        with patch.object(worker, "run", side_effect=["", "", missing]):
+            with self.assertRaisesRegex(worker.StepFailed, "2 missing"):
+                worker.job_github(state)
+        self.assertNotIn("imported_latest", state["github"])
+
+
+class RunTests(unittest.TestCase):
+    def test_a_failure_says_the_last_output_line(self):
+        with self.assertRaisesRegex(worker.StepFailed, "exit 1: .* -- the reason"):
+            worker.run([sys.executable, "-c", "print('detail'); print('the reason'); raise SystemExit(1)"], 60, cwd=Path("."))
+
+    def test_the_output_is_returned(self):
+        self.assertEqual(worker.run([sys.executable, "-c", "print('done')"], 60, cwd=Path(".")).strip(), "done")
 
 
 class StaleGitLockTests(unittest.TestCase):
