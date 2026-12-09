@@ -9,6 +9,10 @@
   00:30 and 12:30   exceptions cms-bot's es-cmssw-exceptions.py (through the cmssdt proxy,
                                no password) -> build_graph.py --es-exceptions-json
                     docs       git update of cmssdt-wiki -> ingest_shifter_docs.py --reconcile
+  04:00             github     the GitHub backup in /data/github (pushed by cmsbld), only when its
+                               latest.txt moved -> build_graph.py --github-issues, then
+                               ingest_github_patches.py (never --reconcile), then
+                               check_github_import.py: every item must be in the graph
   at start          warmup     reads the RelVals, unit tests and test-log problems once, so
                                the first wide question after a restart is not read from disk
 
@@ -18,17 +22,16 @@ runs, an empty or broken exceptions export never reaches the graph. One job at a
 never two. A refresh slot missed while the container was down (reboot, update) runs as
 soon as it starts again.
 
-Not here (they need a Kerberos login to cmssdt9-02; waiting for a service-account
-decision): copying test-log zips and the GitHub issues backup. Test logs arrive in
-/data/received instead, sent from cmssdt9-02 to POST /api/test-logs/batch
-(deploy/cmssdt/send_test_log_scans.py).
+Test-log scans arrive in /data/received (POST /api/test-logs/batch); the GitHub backup
+arrives in /data/github.
 
 Everything it keeps is under /data (DATA_DIR on the host):
   /data/sources/{cmsrepo,shifter-wiki,cms-bot,exceptions}   checkouts + newest export
   /data/worker/state.json     last run and result of every job (read by people/status page)
   /data/worker/logs/<date>.log
 Environment: WORKER_STEPS ("cmsrepo exceptions docs"), WORKER_REFRESH_AT ("00:30,12:30"),
-WORKER_CMSREPO_AT (cmsrepo only; default every hour at :30), WORKER_TESTLOGS_EVERY_MIN (5),
+WORKER_CMSREPO_AT (cmsrepo only; default every hour at :30), WORKER_GITHUB_AT (github only; 04:00),
+WORKER_TESTLOGS_EVERY_MIN (5),
 RECEIVED_KEEP_DAYS (7: imported batches are kept that long; 0 = deleted at once),
 TZ (Europe/Zurich). `worker.py --once <job>` runs one job now.
 """
@@ -49,6 +52,7 @@ SOURCES = DATA / "sources"
 RESULTS = DATA / "results"
 RECEIVED = DATA / "received"
 CLANG = DATA / "clang-logs"
+GITHUB = DATA / "github" / "cms-sw" / "cmssw" / "issues"
 STATE_DIR = DATA / "worker"
 STATE = STATE_DIR / "state.json"
 
@@ -65,6 +69,7 @@ def _times(text: str) -> list[tuple[int, int]]:
 
 REFRESH_AT = _times(os.environ.get("WORKER_REFRESH_AT") or "00:30,12:30")
 CMSREPO_AT = _times(os.environ.get("WORKER_CMSREPO_AT") or ",".join(f"{h:02d}:30" for h in range(24)))
+GITHUB_AT = _times(os.environ.get("WORKER_GITHUB_AT") or "04:00")
 TESTLOGS_EVERY = dt.timedelta(minutes=int(os.environ.get("WORKER_TESTLOGS_EVERY_MIN", "5")))
 REJECTED_KEEP_DAYS = 30
 RECEIVED_KEEP_DAYS = float(os.environ.get("RECEIVED_KEEP_DAYS") or 7)
@@ -100,8 +105,9 @@ def save_state(state: dict) -> None:
     tmp.replace(STATE)
 
 
-def run(cmd: list[str], timeout_s: int, cwd: Path = APP, stdout=None) -> None:
-    """Runs one command; its output goes to the worker log. Raises StepFailed."""
+def run(cmd: list[str], timeout_s: int, cwd: Path = APP, stdout=None) -> str:
+    """Runs one command; its output goes to the worker log and is returned. Raises StepFailed
+    with the last output line, which says why."""
     log("  $ " + " ".join(map(str, cmd)))
     env = dict(os.environ, PYTHONPATH="ingestion")
     try:
@@ -112,8 +118,10 @@ def run(cmd: list[str], timeout_s: int, cwd: Path = APP, stdout=None) -> None:
     out = proc.stdout if stdout is None else proc.stderr
     for line in (out or "").splitlines()[-15:]:
         log("    " + line)
+    last = (out or "").strip().splitlines()[-1:]
     if proc.returncode:
-        raise StepFailed(f"exit {proc.returncode}: {' '.join(map(str, cmd[:3]))}")
+        raise StepFailed(f"exit {proc.returncode}: {' '.join(map(str, cmd[:3]))}" + (f" -- {last[0][:300]}" if last else ""))
+    return out or ""
 
 
 def remove_stale_git_lock(path: Path) -> None:
@@ -196,6 +204,32 @@ def job_docs() -> str:
         cmd += ["--cmsrepo", SOURCES / "cmsrepo"]
     run(cmd, 3600)
     return f"wiki at {when}"
+
+
+def job_github(state: dict) -> str:
+    """Imports the GitHub backup when its latest.txt moved, then checks that every item is in
+    the graph. latest.txt is copied last, so a copy still in progress is not imported; one that
+    moves during the import fails the check and is imported again next time (unchanged items
+    are skipped by their hash)."""
+    if not GITHUB.exists():
+        return "no GitHub backup yet"
+    if not os.access(GITHUB, os.R_OK | os.X_OK):
+        raise StepFailed(f"cannot read {GITHUB} (permissions / SELinux label?)")
+    try:
+        latest = (GITHUB / "latest.txt").read_text().strip()
+    except FileNotFoundError:
+        return "GitHub backup not complete yet (no latest.txt)"
+    when = dt.datetime.fromtimestamp(int(latest)).strftime("%F %H:%M") if latest.isdigit() else latest
+    entry = state.setdefault("github", {})
+    if latest == entry.get("imported_latest"):
+        return f"backup unchanged ({when})"
+    if not (SOURCES / "cmsrepo").is_dir():
+        raise StepFailed("no cmsrepo checkout yet")
+    run([PY, "ingestion/build_graph.py", "--cmsrepo", SOURCES / "cmsrepo", "--github-issues", GITHUB], 6 * 3600)
+    run([PY, "ingestion/ingest_github_patches.py", "--github-issues", GITHUB], 4 * 3600)
+    check = run([PY, "ingestion/check_github_import.py", "--github-issues", GITHUB], 3600).strip().splitlines()
+    entry["imported_latest"] = latest
+    return f"imported backup of {when}: {check[-1] if check else 'checked'}"
 
 
 def newest_result_mtime() -> float:
@@ -298,7 +332,8 @@ def last_refresh_slot(now: dt.datetime, at: list[tuple[int, int]] | None = None)
 def due_jobs(state: dict, now: dt.datetime) -> list[str]:
     due = []
     for name in REFRESH_STEPS:
-        slot = last_refresh_slot(now, CMSREPO_AT if name == "cmsrepo" else REFRESH_AT).isoformat()
+        at = {"cmsrepo": CMSREPO_AT, "github": GITHUB_AT}.get(name, REFRESH_AT)
+        slot = last_refresh_slot(now, at).isoformat()
         if state.get(name, {}).get("tried_at", "") < slot:   # missed or not yet run for this slot
             due.append(name)
     tried = state.get("testlogs", {}).get("tried_at")
@@ -313,7 +348,10 @@ def run_job(name: str, state: dict) -> bool:
     started = time.time()
     log(f"-- {name}")
     try:
-        result = job_testlogs(state) if name == "testlogs" else REFRESH_JOBS[name]()
+        if name in ("testlogs", "github"):
+            result = (job_testlogs if name == "testlogs" else job_github)(state)
+        else:
+            result = REFRESH_JOBS[name]()
         ok = True
     except StepFailed as exc:
         result, ok = f"FAILED ({exc})", False
