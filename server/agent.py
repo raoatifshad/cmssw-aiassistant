@@ -4,14 +4,26 @@ No MCP subprocess — tools are plain Python functions called directly.
 Same <tool_call> text-fallback parsing for models that don't emit
 structured tool_calls (confirmed needed for hf-qwen3-32b-awq).
 """
+import contextvars
 import inspect
 import json
 import os
 import re
+import time
 from typing import Callable
 
 # temperature=0 alone is not repeatable on the CERN gateway: 5 different replies in 6 identical calls, and 1 in 6 with a seed (measured 2026-11-06). People quote these answers.
 LLM_SEED = 42
+
+# when the current chat answer must be ready (time.monotonic()); None = no limit
+ANSWER_DEADLINE: contextvars.ContextVar[float | None] = contextvars.ContextVar("answer_deadline", default=None)
+TIME_LIMIT_ERROR = "API error — time limit for this answer reached"
+
+
+def seconds_left() -> float | None:
+    deadline = ANSWER_DEADLINE.get()
+    return None if deadline is None else deadline - time.monotonic()
+
 
 TOOL_CALL_RE = re.compile(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", re.DOTALL)
 
@@ -571,6 +583,9 @@ class KGChatSession:
         self.messages.append({"role": "user", "content": question})
 
         for _ in range(8):
+            left = seconds_left()
+            if left is not None and left < 5:
+                return TIME_LIMIT_ERROR
             try:
                 request = {
                     "model": self.model,
@@ -594,9 +609,18 @@ class KGChatSession:
                     request["seed"] = LLM_SEED
                 if self.model.startswith("glm-"):
                     request["timeout"] = 45  # high reasoning over large results; the client's default is for quick calls
+                if left is not None:   # no call may run past the deadline
+                    default = getattr(self.client, "timeout", None)
+                    usual = request.get("timeout") or (default if isinstance(default, (int, float)) else left)
+                    request["timeout"] = min(usual, left)
                 try:
                     response = self.client.chat.completions.create(**request)
                 except Exception as exc:
+                    left = seconds_left()
+                    if left is not None and left < 5:
+                        return TIME_LIMIT_ERROR
+                    if left is not None:
+                        request["timeout"] = min(request["timeout"], left)
                     # a gateway hiccup (found 2026-11-05: an HTML 502 now and then, or one slow call) shouldn't lose a whole investigation
                     print(f"WARNING: LLM call failed, trying once more: {str(exc)[:120]}")
                     response = self.client.chat.completions.create(**request)

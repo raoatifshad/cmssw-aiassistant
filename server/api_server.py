@@ -12,6 +12,8 @@ import json
 import os
 import re
 import sys
+import threading
+import time
 import uuid
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait as _wait_futures
 from datetime import datetime, timedelta, timezone
@@ -53,6 +55,7 @@ from server.question_catalog import KNOWN_QUESTIONS  # noqa: E402
 from server import test_log_ingest  # noqa: E402
 from graph.analytics import _github_data_reach, default_ib, neighbour_build, newest_complete_primary, partial_builds, pr_files, pr_origin, relval_counts  # noqa: E402
 from server.agent import (  # noqa: E402
+    ANSWER_DEADLINE,
     parse_json_reply,
     judge_answer_fit,
     route_to_known_question,
@@ -22227,11 +22230,44 @@ def _shift_direct_answer(question: str, sid: str) -> tuple[str, str] | None:
     return None
 
 
+# CHAT_ANSWER_TIME_LIMIT_S must stay below the web front's proxy timeout
+AI_TIME_LIMIT_S = float(os.environ.get("CHAT_AI_TIME_LIMIT_S") or 90)
+ANSWER_TIME_LIMIT_S = float(os.environ.get("CHAT_ANSWER_TIME_LIMIT_S") or 150)
+# the rules' answer, while the AI may still check or replace it
+_ANSWER_SO_FAR: contextvars.ContextVar[list | None] = contextvars.ContextVar("answer_so_far", default=None)
+
+
 @app.post("/api/chat", response_model=ChatResponse)
 def chat(req: ChatRequest):
+    """Answers within ANSWER_TIME_LIMIT_S, with the answer found so far or a short message."""
+    so_far: list = []
+    context = contextvars.copy_context()
+    context.run(_ANSWER_SO_FAR.set, so_far)
+    box: dict = {}
+
+    def work() -> None:
+        box["response"] = context.run(_chat_within_limit, req)
+
+    thread = threading.Thread(target=work, name="chat-answer", daemon=True)
+    thread.start()
+    thread.join(ANSWER_TIME_LIMIT_S)
+    if "response" in box:
+        return box["response"]
+    print(f"WARNING: chat answer took over {ANSWER_TIME_LIMIT_S:.0f} s, stopped waiting: {req.question[:120]!r}")
+    if so_far:
+        return _with_suggestions(so_far[0])
+    return ChatResponse(
+        answer=(f"This question needs more time than the chat allows ({ANSWER_TIME_LIMIT_S:.0f} s), so I stopped. "
+                "Please ask a narrower question, e.g. name the issue, PR or workflow number directly."),
+        session_id=req.session_id or str(uuid.uuid4()), route="timeout", citations=[], github_matches=None,
+        actions=_CAPABILITY_ACTIONS)
+
+
+def _chat_within_limit(req: ChatRequest) -> "ChatResponse":
     """Never a bare HTTP 500 in the chat window: an unexpected error in one handler is logged
     and answered with a short message (found 2026-10-16: a closed DB session in one search
     helper failed the whole request)."""
+    ANSWER_DEADLINE.set(time.monotonic() + AI_TIME_LIMIT_S)
     try:
         response = _ai_supervised_chat(req) if AI_SUPERVISOR_ENABLED and _llm_client is not None else _chat(req)
         return _with_suggestions(response)
@@ -22316,6 +22352,8 @@ def _ai_supervised_chat(req: ChatRequest):
         history = _ai_supervisor_history.get(req.session_id or "", [])
         first = _chat(req)
         sid = first.session_id
+        if _ANSWER_SO_FAR.get() is not None and first.route != _NEEDS_AI_ROUTE:
+            _ANSWER_SO_FAR.get().append(first)
         final, note = _ai_supervise(req, first, sid, history)
     finally:
         _NEEDS_AI_ONLY.reset(needs_ai_token)
