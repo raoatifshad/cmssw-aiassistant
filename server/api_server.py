@@ -22470,6 +22470,14 @@ def _ai_supervised_chat(req: ChatRequest):
 # gpt-oss-20b answered in 1-3 s, so each check cost the full limit. On 11-05 GLM judged in 1.3 s: at that speed it still always decides.
 _QUICK_CHECK_GRACE_S = 5.0
 _QUICK_CHECK_POOL = ThreadPoolExecutor(max_workers=16, thread_name_prefix="quick-check")
+# after this many late replies in a row DEFAULT_MODEL gets no grace, until one of its replies is quick again
+_MAX_LATE = 3
+_late = {"count": 0}
+
+
+def _note_speed(started: float, future) -> None:
+    if not future.cancelled() and future.result() is not None and _time.monotonic() - started <= _QUICK_CHECK_GRACE_S:
+        _late["count"] = 0
 
 
 def _preferred_in_time(what: str, call):
@@ -22486,10 +22494,12 @@ def _preferred_in_time(what: str, call):
     started = _time.monotonic()
     first = _QUICK_CHECK_POOL.submit(answer_stats.in_context(safe), DEFAULT_MODEL)
     second = _QUICK_CHECK_POOL.submit(answer_stats.in_context(safe), REVIEW_MODEL)
+    first.add_done_callback(lambda future: _note_speed(started, future))
     _wait_futures([first, second], return_when=FIRST_COMPLETED)
     if not first.done():
         # REVIEW_MODEL is done: a usable reading gets DEFAULT_MODEL only the grace, an unusable one leaves DEFAULT_MODEL its own limit
-        _wait_futures([first], timeout=_QUICK_CHECK_GRACE_S if second.result() is not None else None)
+        _wait_futures([first], timeout=(_QUICK_CHECK_GRACE_S if _late["count"] < _MAX_LATE else 0) if second.result() is not None else None)
+        _late["count"] += not first.done()
     if first.done() and first.result() is not None:
         chosen, result = DEFAULT_MODEL, first.result()
     else:
