@@ -22,6 +22,8 @@ _OWN_SUBJECT_RE = re.compile(r"CMSSW_\d+_\d+|\b\d{1,8}\.\d{1,7}\b|\b[A-Z][A-Za-z
 _THE_ERROR_RE = re.compile(r"\b(?:this|that|the|these|those)\s+(?:pasted\s+)?(?:error|exception|crash)s?\b", re.IGNORECASE)
 _CHOICE_RE = re.compile(r"^\s*(?:the\s+)?(?:(first|1st|1)|(second|2nd|2)|(third|3rd|3)|(fourth|4th|4))\b(?:\s+one)?\s*\.?\s*$", re.IGNORECASE)
 
+MAX_SESSIONS, MAX_INVESTIGATIONS, MAX_ERRORS, MAX_PASTE_CHARS = 2000, 20, 8, 8000
+
 _lock = threading.Lock()
 _sessions: dict[str, dict] = {}
 _FINDINGS: contextvars.ContextVar[list | None] = contextvars.ContextVar("investigation_findings", default=None)
@@ -67,12 +69,29 @@ def describe(sig: dict) -> str:
 
 
 def _session(sid: str) -> dict:
-    return _sessions.setdefault(sid, {"turn": 0, "active": None, "investigations": {}, "ambiguous": [], "pending": None, "other_failure": False})
+    """The session's state; the longest unused sessions are dropped."""
+    state = _sessions.pop(sid, None) or {"turn": 0, "made": 0, "active": None, "investigations": {}, "ambiguous": [], "pending": None, "other_failure": False}
+    _sessions[sid] = state
+    while len(_sessions) > MAX_SESSIONS:
+        _sessions.pop(next(iter(_sessions)))
+    return state
+
+
+def _different_errors(text: str) -> list[str]:
+    """The errors in a paste, each once."""
+    errors: dict[tuple, str] = {}
+    for error in split_errors(text):
+        key = tuple((name, re.sub(r"\d+", "0", value) if name == "message" else value) for name, value in signature(error).items())
+        errors.setdefault(key, error[:MAX_PASTE_CHARS])
+    return list(errors.values())[:MAX_ERRORS]
 
 
 def _new(state: dict, turn: int, **fields) -> str:
-    inv_id = f"inv{len(state['investigations']) + 1}"
+    state["made"] += 1
+    inv_id = f"inv{state['made']}"
     state["investigations"][inv_id] = {"id": inv_id, "turn": turn, "facts": [], **fields}
+    while len(state["investigations"]) > MAX_INVESTIGATIONS:
+        state["investigations"].pop(next(iter(state["investigations"])))
     return inv_id
 
 
@@ -90,7 +109,7 @@ def on_question(sid: str, question: str) -> dict:
         state = _session(sid)
         state["turn"] += 1
         turn = state["turn"]
-        errors = split_errors(question)
+        errors = _different_errors(question)
         if errors:
             ids = [_new(state, turn, error=signature(e), paste=e) for e in errors]
             state["active"], state["ambiguous"] = (ids[0], []) if len(ids) == 1 else (None, ids)
@@ -124,6 +143,10 @@ def on_question(sid: str, question: str) -> dict:
 
 
 def _chosen(state: dict, question: str) -> str | None:
+    number = re.fullmatch(r"\s*(\d)\s*\.?\s*", question or "")
+    if number:
+        index = int(number.group(1)) - 1
+        return state["ambiguous"][index] if 0 <= index < len(state["ambiguous"]) else None
     choice = _CHOICE_RE.match(question or "")
     if choice:
         index = next(i for i, g in enumerate(choice.groups()) if g)

@@ -124,6 +124,60 @@ class FocusTests(unittest.TestCase):
             self.assertTrue(inv.is_follow_up(q), q)
 
 
+class MemoryTests(unittest.TestCase):
+    """What is kept in memory has a limit, and clearing a chat removes its part."""
+
+    def setUp(self):
+        from unittest.mock import patch
+        patcher = patch.object(inv, "_sessions", {})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_the_longest_unused_sessions_are_dropped(self):
+        from unittest.mock import patch
+        with patch.object(inv, "MAX_SESSIONS", 3):
+            for sid in ("a", "b", "c"):
+                inv.on_question(sid, EC + "\nis this reported?")
+            inv.on_question("a", "which PR fixed it?")             # used again: "b" is now the oldest
+            inv.on_question("d", EC + "\nis this reported?")
+        self.assertEqual(list(inv._sessions), ["c", "a", "d"])
+        self.assertEqual(inv.active("a")["error"]["category"], "EventCorruption")
+        self.assertIsNone(inv.active("b"))
+
+    def test_investigations_of_one_session_are_limited_and_ids_stay_unique(self):
+        for number in range(inv.MAX_INVESTIGATIONS + 5):
+            inv.on_question("s", f"what is issue #{50000 + number} about?")
+        kept = inv._sessions["s"]["investigations"]
+        self.assertEqual(len(kept), inv.MAX_INVESTIGATIONS)
+        self.assertEqual(inv.active("s")["focus"], 50000 + inv.MAX_INVESTIGATIONS + 4)
+        self.assertEqual(inv.active("s")["id"], f"inv{inv.MAX_INVESTIGATIONS + 5}")
+
+    def test_the_same_error_repeated_in_a_log_is_one_error(self):
+        again = MTD.replace("event: 4 stream: 1", "event: 7 stream: 3")
+        inv.on_question("s", MTD + "\n" + again + "\nis this reported?")
+        self.assertIsNone(inv.on_question("s", "which code caused this?")["clarify"])
+        self.assertEqual(len(inv._sessions["s"]["investigations"]), 1)
+
+    def test_modules_that_differ_only_in_a_number_stay_separate_and_any_listed_number_can_be_chosen(self):
+        errors = [f"An exception of category 'A' occurred while\n [0] Calling method for module Maker/'maker{n}'\nException Message:\nid {n}{n} bad\n" for n in range(1, 7)]
+        inv.on_question("s", "".join(errors))
+        self.assertIn("You pasted 6 errors", inv.on_question("s", "which code caused this?")["clarify"])
+        self.assertEqual(inv.on_question("s", "6")["question"], "which code caused this?")
+        self.assertEqual(inv.active("s")["error"]["module_label"], "maker6")
+
+    def test_a_huge_paste_is_kept_short(self):
+        inv.on_question("s", "An exception of category 'A' occurred while\n" + "x" * 100_000)
+        self.assertEqual(len(inv.active("s")["paste"]), inv.MAX_PASTE_CHARS)
+
+    def test_clearing_the_chat_forgets_it(self):
+        from unittest.mock import patch
+        from server import api_server
+        inv.on_question("s", EC + "\nis this reported?")
+        with patch.object(api_server, "get_driver"):
+            api_server.reset("s")
+        self.assertIsNone(inv.active("s"))
+
+
 class FactTests(unittest.TestCase):
     def setUp(self):
         self.sid = self.id()

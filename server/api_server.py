@@ -175,6 +175,10 @@ _pasted_exception_search_contexts: dict[str, dict[str, int | str]] = {}
 _last_issue_contexts: dict[str, int] = {}
 # the previous answered turn per session, for short follow-ups ("who wrote it?", "and in the CLANG one?")
 _turn_memory: dict[str, dict[str, str]] = {}
+# chats in the order they were last used, and when a chat was cleared (ids only)
+_recent_sessions: dict[str, None] = {}
+_cleared_sessions: dict[str, float] = {}
+_recent_sessions_lock = threading.Lock()
 _llm_client = None
 TOOLS.update(read_github_item=read_github_item, read_pr_changes=read_pr_changes)  # avoids a circular import
 _pipeline: LogRAGPipeline | None = None
@@ -450,11 +454,14 @@ def _log_router_shadow_decision(
     nothing here needs to finish before the response does."""
     if not ROUTER_SHADOW_ENABLED or _llm_client is None:
         return
+    started = time.monotonic()
     try:
         capability_names = [c.name for c in _request_planner.capabilities if not c.llm_only]
         llm_result = propose_capability_classification(_llm_client, DEFAULT_MODEL, question, capability_names)
         llm_capability = (llm_result or {}).get("capability")
         llm_confidence = (llm_result or {}).get("confidence")
+        if _cleared_sessions.get(session_id, 0) > started:
+            return   # the chat was cleared meanwhile
         driver = get_driver()
         try:
             with driver.session() as session:
@@ -22317,6 +22324,8 @@ def _chat_within_limit(req: ChatRequest) -> "ChatResponse":
         response = _ai_supervised_chat(req) if AI_SUPERVISOR_ENABLED and _llm_client is not None else _chat(req)
         if req.session_id:
             _keep_investigation_facts(req.session_id, response)
+        if getattr(response, "session_id", None):
+            _used_now(response.session_id)
         print(f"answer stats: {getattr(response, 'route', '?')}, {time.monotonic() - started:.1f} s, {answer_stats.summary(stats)}")
         return _with_suggestions(response)
     except Exception:
@@ -22327,6 +22336,12 @@ def _chat_within_limit(req: ChatRequest) -> "ChatResponse":
             answer=("Something went wrong while looking this up, sorry -- the error is logged. Please try again or "
                     "rephrase, e.g. name the IB tag, workflow number or PR number directly."),
             session_id=sid, route="error", citations=[], github_matches=None, actions=_CAPABILITY_ACTIONS)
+    finally:
+        if req.session_id and _cleared_sessions.get(req.session_id, 0) > started:
+            try:
+                _erase_chat(req.session_id)
+            except Exception as exc:
+                print(f"WARNING: could not clear persisted chat: {exc}")
 
 
 def _keep_investigation_facts(sid: str, response: "ChatResponse") -> None:
@@ -24064,32 +24079,59 @@ def test_log_problems(
         raise HTTPException(422, str(exc))
 
 
+def _session_stores() -> list[dict]:
+    """Everything the server keeps in memory per chat."""
+    from server import github_ask, pr_cause
+    return [_sessions, _pr_contexts, _pending_ib_comparisons, _failed_relval_contexts, _pending_relval_scopes, _pending_unittest_scopes,
+            _pending_workflow_choices, _last_workflow_contexts, _last_capability_contexts, _pending_frequent_failure_scopes, _latest_ib_contexts,
+            _latest_ib_arch_contexts, _relval_exception_contexts, _pasted_exception_search_contexts, _last_issue_contexts, _turn_memory,
+            _default_tag_notes, _session_pastes, _workflow_newest_failing_tag, _last_failed_builds, _session_questions, _last_exception_answers,
+            _last_package_contexts, _last_series_compares, _ai_supervisor_history, _request_planner.pending,
+            github_ask._subjects, pr_cause._state, pr_cause.answered_paste]
+
+
+def _forget_in_memory(session_id: str) -> None:
+    for store in _session_stores():
+        store.pop(session_id, None)
+    investigation.forget(session_id)
+
+
+def _used_now(session_id: str) -> None:
+    """Keeps only the chats used last in memory."""
+    with _recent_sessions_lock:
+        _recent_sessions.pop(session_id, None)
+        _recent_sessions[session_id] = None
+        oldest = [next(iter(_recent_sessions))] if len(_recent_sessions) > investigation.MAX_SESSIONS else []
+        for old in oldest:
+            _recent_sessions.pop(old)
+    for old in oldest:
+        _forget_in_memory(old)
+
+
+def _erase_chat(session_id: str) -> None:
+    """The whole chat: memory, its messages, its routing records and their log."""
+    _forget_in_memory(session_id)
+    driver = get_driver()
+    try:
+        with driver.session() as session:
+            session.run("MATCH (chat:ChatSession {session_id:$session_id}) "
+                        "OPTIONAL MATCH (chat)-[:HAS_TURN|HAS_PLAN_DECISION|HAS_PENDING_PLAN]->(part) DETACH DELETE chat, part", session_id=session_id)
+            session.run("MATCH (pending:ChatPendingPlan {session_id:$session_id}) DETACH DELETE pending", session_id=session_id)
+            session.run("MATCH (log:RouterShadowLog {session_id:$session_id}) DETACH DELETE log", session_id=session_id)
+    finally:
+        driver.close()
+
+
 @app.delete("/api/chat/{session_id}")
 def reset(session_id: str):
-    _sessions.pop(session_id, None)
-    _pr_contexts.pop(session_id, None)
-    _pending_ib_comparisons.pop(session_id, None)
-    _failed_relval_contexts.pop(session_id, None)
-    _pending_relval_scopes.pop(session_id, None)
-    _pending_unittest_scopes.pop(session_id, None)
-    _pending_workflow_choices.pop(session_id, None)
-    _last_workflow_contexts.pop(session_id, None)
-    _pending_frequent_failure_scopes.pop(session_id, None)
-    _latest_ib_contexts.pop(session_id, None)
-    _relval_exception_contexts.pop(session_id, None)
-    _pasted_exception_search_contexts.pop(session_id, None)
+    with _recent_sessions_lock:
+        _recent_sessions.pop(session_id, None)
+        _cleared_sessions[session_id] = time.monotonic()   # a late answer must not bring the chat back
+        while len(_cleared_sessions) > investigation.MAX_SESSIONS:
+            _cleared_sessions.pop(next(iter(_cleared_sessions)))
     try:
-        driver = get_driver()
-        with driver.session() as session:
-            session.run(
-                "MATCH (chat:ChatSession {session_id:$session_id}) "
-                "OPTIONAL MATCH (chat)-[:HAS_TURN]->(turn:ChatTurn) "
-                "DETACH DELETE chat, turn",
-                session_id=session_id,
-            )
+        _erase_chat(session_id)
     except Exception as exc:
         print(f"WARNING: could not clear persisted chat: {exc}")
-    finally:
-        if "driver" in locals():
-            driver.close()
+        raise HTTPException(status_code=503, detail="The conversation could not be cleared, please try again.")
     return {"ok": True}
