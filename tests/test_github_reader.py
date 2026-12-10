@@ -135,6 +135,14 @@ class ItemTests(unittest.TestCase):
         self.assertGreater(result["comments_omitted"], 0)
         self.assertTrue(result["description_truncated"])
 
+    def test_the_conclusion_after_a_long_log_is_kept(self):
+        item = [{"kind": "Issue", "title": "t", "body": "", "state": "closed", "merged_at": None}]
+        body = "in 1100\n```\n" + "a" * 900 + "\n```\nwhile in 2300\n```\n" + "b" * 900 + "\n```\nThe latter is missing `--filein`"
+        with patch.object(reader, "_run_query", side_effect=[item, [{"author": "makortel", "at": "2026-09-28", "body": body}]]):
+            text = reader.read_github_item(52002)["comments"][0]["text"]
+        self.assertTrue(text.endswith("The latter is missing `--filein`"))
+        self.assertIn("[...]", text)
+
     def test_unknown_number(self):
         with patch.object(reader, "_run_query", return_value=[]):
             self.assertFalse(reader.read_github_item(99999)["found"])

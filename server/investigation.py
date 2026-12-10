@@ -19,6 +19,7 @@ _ITEM_RE = re.compile(r"(?:\b(?:pr|pull\s+request|issue)\s*#?\s*|#)(\d{4,6})\b",
 _REFERENCE_RE = re.compile(r"\b(?:this|that|it|its|these|those|them|the\s+(?:error|exception|failure|crash|problem|issue|fix|pr|patch|change))\b"
                            r"|^\s*(?:and\s+)?(?:why|since\s+when|who|how\s+come|where|which\s+one)\b[^?]{0,15}\??\s*$", re.IGNORECASE)
 _OWN_SUBJECT_RE = re.compile(r"CMSSW_\d+_\d+|\b\d{1,8}\.\d{1,7}\b|\b[A-Z][A-Za-z0-9]+/[A-Z][A-Za-z0-9]+\b|\b(?:el|fc|slc)\d+_[a-z0-9]+_gcc\d+\b")
+_THE_ERROR_RE = re.compile(r"\b(?:this|that|the|these|those)\s+(?:pasted\s+)?(?:error|exception|crash)s?\b", re.IGNORECASE)
 _CHOICE_RE = re.compile(r"^\s*(?:the\s+)?(?:(first|1st|1)|(second|2nd|2)|(third|3rd|3)|(fourth|4th|4))\b(?:\s+one)?\s*\.?\s*$", re.IGNORECASE)
 
 _lock = threading.Lock()
@@ -66,7 +67,7 @@ def describe(sig: dict) -> str:
 
 
 def _session(sid: str) -> dict:
-    return _sessions.setdefault(sid, {"turn": 0, "active": None, "investigations": {}, "ambiguous": [], "pending": None})
+    return _sessions.setdefault(sid, {"turn": 0, "active": None, "investigations": {}, "ambiguous": [], "pending": None, "other_failure": False})
 
 
 def _new(state: dict, turn: int, **fields) -> str:
@@ -93,8 +94,12 @@ def on_question(sid: str, question: str) -> dict:
         if errors:
             ids = [_new(state, turn, error=signature(e), paste=e) for e in errors]
             state["active"], state["ambiguous"] = (ids[0], []) if len(ids) == 1 else (None, ids)
-            state["pending"] = None
+            state["pending"], state["other_failure"] = None, False
             return {"turn": turn, "clarify": None, "question": question}
+        if not state["active"] and not state["ambiguous"] and not state["other_failure"] and is_follow_up(question) and _THE_ERROR_RE.search(question):
+            # "this exception" still means the pasted one
+            pasted = [i for i, found in state["investigations"].items() if found.get("paste")]
+            state["active"], state["ambiguous"] = (pasted[0], []) if len(pasted) == 1 else (None, pasted)
         if state["ambiguous"]:
             choice = _chosen(state, question)
             if choice:
@@ -105,7 +110,7 @@ def on_question(sid: str, question: str) -> dict:
                 state["pending"] = question
                 options = "\n".join(f"{n}. {describe(state['investigations'][i]['error'])}" for n, i in enumerate(state["ambiguous"], 1))
                 return {"turn": turn, "question": question,
-                        "clarify": f"Your paste has {len(state['ambiguous'])} errors. Which one do you mean?\n{options}\n\nReply with its number."}
+                        "clarify": f"You pasted {len(state['ambiguous'])} errors. Which one do you mean?\n{options}\n\nReply with its number."}
         numbers = [int(n) for n in _ITEM_RE.findall(question)]
         active = state["investigations"].get(state["active"]) if state["active"] else None
         known = {f["number"] for f in active["facts"]} | {active.get("focus")} if active else set()
@@ -114,6 +119,7 @@ def on_question(sid: str, question: str) -> dict:
             state["active"], state["ambiguous"] = _new(state, turn, focus=new[0], error={}), []
         elif not numbers and not is_follow_up(question):
             state["active"], state["ambiguous"], state["pending"] = None, [], None   # another subject
+            state["other_failure"] = state["other_failure"] or bool(_OWN_SUBJECT_RE.search(question))
         return {"turn": turn, "clarify": None, "question": question}
 
 

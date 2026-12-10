@@ -80,6 +80,20 @@ class FocusTests(unittest.TestCase):
             inv.on_question(self.sid, "what caused it?")
             self.assertIsNone(inv.active(self.sid), other)
 
+    def test_this_exception_means_the_pasted_one_unless_another_failure_came_up(self):
+        inv.on_question(self.sid, EC + "\nis this reported?")
+        inv.on_question(self.sid, "what is the latest IB?")
+        inv.on_question(self.sid, "which code caused this exception?")
+        self.assertEqual(inv.active(self.sid)["error"]["category"], "EventCorruption")
+        inv.on_question(self.sid, "where is 38634.99 failing?")
+        inv.on_question(self.sid, "which code caused this exception?")
+        self.assertIsNone(inv.active(self.sid))
+
+    def test_this_exception_with_two_pasted_errors_is_asked(self):
+        for text in (EC + "\nis this reported?", MTD + "\nis this reported?", "what is the latest IB?"):
+            inv.on_question(self.sid, text)
+        self.assertIn("You pasted 2 errors", inv.on_question(self.sid, "which code caused this exception?")["clarify"])
+
     def test_the_cause_rule_still_knows_the_error_without_the_session_paste(self):
         from unittest.mock import patch
         from server import api_server, pr_cause
@@ -93,7 +107,7 @@ class FocusTests(unittest.TestCase):
     def test_ambiguous_follow_up_asks_and_the_choice_answers_the_pending_question(self):
         inv.on_question(self.sid, MTD + "\n" + EC + "\nare these reported?")
         asked = inv.on_question(self.sid, "which code caused this?")
-        self.assertIn("2 errors", asked["clarify"])
+        self.assertIn("You pasted 2 errors", asked["clarify"])
         self.assertIn("1. `ProductNotFound`", asked["clarify"])
         self.assertIn("2. `EventCorruption`", asked["clarify"])
         chosen = inv.on_question(self.sid, "the second one")

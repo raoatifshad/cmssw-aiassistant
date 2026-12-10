@@ -55,7 +55,7 @@ from server.question_catalog import KNOWN_QUESTIONS  # noqa: E402
 from server import test_log_ingest  # noqa: E402
 from graph.analytics import _github_data_reach, default_ib, neighbour_build, newest_complete_primary, partial_builds, pr_files, pr_origin, relval_counts  # noqa: E402
 from graph.github_reader import read_github_item, read_pr_changes  # noqa: E402
-from server import answer_stats, investigation  # noqa: E402
+from server import answer_stats, cause_pipeline, investigation  # noqa: E402
 from server.agent import (  # noqa: E402
     ANSWER_DEADLINE,
     parse_json_reply,
@@ -10883,7 +10883,8 @@ _LOG_TEXT_RE = re.compile(r"exception of category|Exception Message|Traceback|==
 _REPORTED_FOLLOW_UP_RE = re.compile(r"^\s*(?:and\s+|also\s+|so\s+)?(?:(?:has|have|did|is|was|were|are|who|any|anyone|does|do|check)\b.*\b(?:it|this|that|one)|any\s+(?:open\s+)?(?:prs?|issues?|comments?|tickets?)|"
                                     r"(?:who\s+)?(?:reported|raised)(?:\s+already)?)\s*[?.!]*\s*$", re.IGNORECASE)
 _session_pastes: dict[str, str] = {}
-_SESSION_PASTE_KEEP_ROUTES = ("deterministic:github_reported", "deterministic:paste_follow_up", "llm:fix_draft")
+_SESSION_PASTE_KEEP_ROUTES = ("deterministic:github_reported", "deterministic:paste_follow_up", "llm:fix_draft", "llm:investigation_cause",
+                              "deterministic:investigation_cause", "deterministic:investigation_fix", "deterministic:investigation_fix_code")
 
 
 def _looks_like_error_text(text: str) -> bool:
@@ -22360,7 +22361,7 @@ def sample_questions():
 
 
 # already read by the LLM, or answers that aren't lookups: nothing for the supervisor to check
-_AI_SUPERVISOR_SKIP_ROUTES = ("conversational", "clarification", "error", "llm:", "deterministic:test_log_problem",
+_AI_SUPERVISOR_SKIP_ROUTES = ("conversational", "clarification", "error", "llm:", "deterministic:investigation_", "deterministic:test_log_problem",
                               "deterministic:relval_exception_message", "deterministic:error_line_github")
 _AI_SUPERVISOR_MAX_QUESTION = 600  # a paste, not a question
 _ai_supervisor_history: dict[str, list[dict]] = {}
@@ -22808,6 +22809,14 @@ def _chat(req: ChatRequest):
     conversational = _conversational_response(sid, original_question)
     if conversational:
         return conversational
+    # the investigated error, before the IB-window rule
+    try:
+        investigated = cause_pipeline.answer(original_question, sid, _llm_client, [DEFAULT_MODEL, REVIEW_MODEL], _pr_status, _github_export_note)
+    except Exception as exc:
+        print(f"WARNING: investigation answer failed: {exc}")
+        investigated = None
+    if investigated:
+        return _chat_response(sid, original_question, *investigated)
     # the demo's main chain (owner 2026-11-12): "which PR caused it?" -> "what code did that PR touch?", by rules (server/pr_cause.py); the AI path
     # took 80-95 s per turn and followed up on an unrelated PR (36434.0: #52397 instead of #51861, which touched BTLBaseRecHitSoAProducerAlgo.h)
     try:

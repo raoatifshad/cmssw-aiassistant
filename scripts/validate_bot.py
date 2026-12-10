@@ -319,8 +319,7 @@ def build_scenarios(tag: str, arch: str) -> list[Scenario]:
                  expect_contains=["#52002"], forbid_regex=[_52004_AS_CAUSE], max_seconds=150),
             Turn("which code caused this exception?",
                  expect_contains=["#52004", "WorkFlowRunner.py", "foundLocalPU"], expect_regex=[_FIXED_BY_52004],
-                 forbid_regex=[_52004_AS_CAUSE], must_not_contain=["This question needs more time"], max_seconds=150,
-                 known_gap="follow-up investigation plan, steps 3-7: the follow-up does not read the issue and the fix PR's diff yet"),
+                 forbid_regex=[_52004_AS_CAUSE], must_not_contain=["This question needs more time"], max_seconds=150),
         ]),
         # the fix PR has no saved diff: the answer says so
         Scenario("pasted error, fix diff missing -> reported? -> which code caused it", [
@@ -328,9 +327,9 @@ def build_scenarios(tag: str, arch: str) -> list[Scenario]:
                  expect_contains=["#52723", "#52744"], expect_regex=[_FIXED_BY_52744],
                  forbid_regex=[_CAUSED_BY_52278], max_seconds=150),
             Turn("which code caused this exception?",
-                 expect_contains=["#52744"], expect_regex=[_FIXED_BY_52744],
-                 forbid_regex=[_CAUSED_BY_52278], must_not_contain=["This question needs more time"], max_seconds=150,
-                 known_gap="follow-up investigation plan, steps 3-7: the follow-up does not read the issue and the fix PR's diff yet"),
+                 # the diff itself once the backup has it
+                 expect_contains=["#52744"], expect_regex=[_FIXED_BY_52744, r"Code of PR #52744: not available|mixData:MergedMtdTruthLC"],
+                 forbid_regex=[_CAUSED_BY_52278], must_not_contain=["This question needs more time"], max_seconds=150),
         ]),
         Scenario("PR/Issue ask about a named unit test, then 'related to this'", [
             Turn('is there any issue or PR open for "testVolumes crashes"', expect_contains=["#51089", "Open: "]),

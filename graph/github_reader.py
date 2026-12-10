@@ -143,6 +143,14 @@ def read_pr_changes(number: int, names: str = "") -> dict:
                     + ("" if not wanted or any(p["matches_names"] for p in chosen["pieces"]) else " None of the shown code contains the given names.")}
 
 
+def shorten_blocks(text: str, keep: int = 300) -> str:
+    """Cuts long quoted logs in their middle."""
+    def cut(match: re.Match) -> str:
+        block = match.group(1)
+        return "```" + (block if len(block) <= keep else block[:keep * 2 // 3] + " [...] " + block[-keep // 3:]) + "```"
+    return re.sub(r"```(.*?)```", cut, text or "", flags=re.DOTALL)
+
+
 def read_github_item(number: int) -> dict:
     """One cmssw Issue or PR by number: title, description, state and what people wrote in its comments (bot comments left out)."""
     number = int(number)
@@ -154,7 +162,7 @@ def read_github_item(number: int) -> dict:
     item = rows[0]
     comments = _run_query("MATCH (i {repo:'cmssw', number:$number})-[:HAS_COMMENT]->(c:GitHubComment) WHERE i:Issue OR i:PR "
                           "RETURN c.author AS author, c.created_at AS at, c.body AS body ORDER BY c.created_at", {"number": number})
-    people = [c for c in comments if c["author"] not in _BOTS and len((c["body"] or "").strip()) > 15]
+    people = [{**c, "body": shorten_blocks(c["body"])} for c in comments if c["author"] not in _BOTS and len((c["body"] or "").strip()) > 15]
     # comments about a cause or fix first, then the newest
     order = sorted(range(len(people)), key=lambda i: (not _TELLING_RE.search(people[i]["body"]), -i))
     keep, size = set(), 0
