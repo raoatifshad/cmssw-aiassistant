@@ -12,6 +12,8 @@ import re
 import time
 from typing import Callable
 
+from server.answer_stats import count
+
 # temperature=0 alone is not repeatable on the CERN gateway: 5 different replies in 6 identical calls, and 1 in 6 with a seed (measured 2026-11-06). People quote these answers.
 LLM_SEED = 42
 
@@ -569,6 +571,7 @@ class KGChatSession:
         ])
 
     def _execute_tool(self, name: str, args: dict) -> str:
+        count("tool_calls")
         name = clean_tool_name(name)
         fn = self.tools_registry.get(name)
         if not fn:

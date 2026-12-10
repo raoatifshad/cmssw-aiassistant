@@ -54,6 +54,7 @@ from server.pr_cause import answered_paste as pr_cause_answered_paste, cause_ans
 from server.question_catalog import KNOWN_QUESTIONS  # noqa: E402
 from server import test_log_ingest  # noqa: E402
 from graph.analytics import _github_data_reach, default_ib, neighbour_build, newest_complete_primary, partial_builds, pr_files, pr_origin, relval_counts  # noqa: E402
+from server import answer_stats  # noqa: E402
 from server.agent import (  # noqa: E402
     ANSWER_DEADLINE,
     parse_json_reply,
@@ -10618,8 +10619,8 @@ def _readings_in_time(paste: str, batches: list[list[dict]]) -> tuple[dict[str, 
     started = _time.monotonic()
     pool = ThreadPoolExecutor(max_workers=2 * len(batches))
     try:
-        review = [pool.submit(judge_github_matches, _llm_client, REVIEW_MODEL, paste, batch) for batch in batches]
-        primary = [pool.submit(judge_github_matches, _llm_client, DEFAULT_MODEL, paste, batch) for batch in batches]
+        review = [pool.submit(answer_stats.in_context(judge_github_matches), _llm_client, REVIEW_MODEL, paste, batch) for batch in batches]
+        primary = [pool.submit(answer_stats.in_context(judge_github_matches), _llm_client, DEFAULT_MODEL, paste, batch) for batch in batches]
     finally:
         pool.shutdown(wait=False)
 
@@ -22267,9 +22268,12 @@ def _chat_within_limit(req: ChatRequest) -> "ChatResponse":
     """Never a bare HTTP 500 in the chat window: an unexpected error in one handler is logged
     and answered with a short message (found 2026-10-16: a closed DB session in one search
     helper failed the whole request)."""
-    ANSWER_DEADLINE.set(time.monotonic() + AI_TIME_LIMIT_S)
+    started = time.monotonic()
+    ANSWER_DEADLINE.set(started + AI_TIME_LIMIT_S)
+    stats = answer_stats.start()
     try:
         response = _ai_supervised_chat(req) if AI_SUPERVISOR_ENABLED and _llm_client is not None else _chat(req)
+        print(f"answer stats: {getattr(response, 'route', '?')}, {time.monotonic() - started:.1f} s, {answer_stats.summary(stats)}")
         return _with_suggestions(response)
     except Exception:
         import traceback
@@ -22391,8 +22395,8 @@ def _preferred_in_time(what: str, call):
     if REVIEW_MODEL == DEFAULT_MODEL:
         return safe(DEFAULT_MODEL)
     started = _time.monotonic()
-    first = _QUICK_CHECK_POOL.submit(safe, DEFAULT_MODEL)
-    second = _QUICK_CHECK_POOL.submit(safe, REVIEW_MODEL)
+    first = _QUICK_CHECK_POOL.submit(answer_stats.in_context(safe), DEFAULT_MODEL)
+    second = _QUICK_CHECK_POOL.submit(answer_stats.in_context(safe), REVIEW_MODEL)
     _wait_futures([first, second], return_when=FIRST_COMPLETED)
     if not first.done():
         # REVIEW_MODEL is done: a usable reading gets DEFAULT_MODEL only the grace, an unusable one leaves DEFAULT_MODEL its own limit
