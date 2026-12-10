@@ -1208,6 +1208,14 @@ def _with_full_year_dates(question: str) -> str:
     return re.sub(r"\b(20\d\d-[01]\d-[0-3]\d)\s+(?:at\s+)?([0-2]\d):?00\b", r"\1-\g<2>00", question)
 
 
+# "the latest PR in the database": where the data is kept, not a topic to search for
+_DATA_PLACE_RE = re.compile(
+    r"(\b(?:latest|newest|last|most\s+recent(?:ly)?|recent)\s+(?:(?:merged|open|closed|cmssw|relval)\s+){0,2}"
+    r"(?:prs?|pull\s+requests?|issues?|ibs?|builds?|exceptions?))"
+    r"(?:\s+(?:that\s+)?(?:(?:is|are)\s+)?(?:available|stored|present|imported|recorded|(?:you|we)\s+have))?"
+    r"\s+(?:in|from|of)\s+(?:the|your|our|this)\s+(?:knowledge\s+)?(?:database|db|data|graph)(?=\s*[?.!]*\s*$)", re.IGNORECASE)
+
+
 def _normalize_deterministic_question(question: str) -> str:
     """Normalize high-confidence phrasing variants before deterministic routing."""
     normalized = _with_full_year_dates(question)
@@ -18693,7 +18701,7 @@ def _latest_exception_answer(question: str) -> str | None:
 
 def _latest_pr_answer(question: str) -> str | None:
     """ "what is the latest PR" (found 2026-11-04: an LLM table, with the newest PR missing)."""
-    if not re.fullmatch(r"\s*(?:what(?:'s|\s+is)\s+)?the\s+(?:latest|newest|most\s+recent|last)\s+(?:pr|pull\s+request)(?:\s+number)?(?:\s+you\s+have)?\s*[?.!]*\s*", question, re.IGNORECASE):
+    if not re.fullmatch(r"\s*(?:(?:what|which)(?:'s|\s+is|\s+was)\s+|(?:show|tell|give)\s+me\s+)?the\s+(?:latest|newest|most\s+recent|last)\s+(?:cmssw\s+)?(?:pr|pull\s+request)(?:\s+number)?(?:\s+you\s+have)?\s*[?.!]*\s*", question, re.IGNORECASE):
         return None
     driver = get_driver()
     try:
@@ -22377,7 +22385,7 @@ def sample_questions():
 
 # already read by the LLM, or answers that aren't lookups: nothing for the supervisor to check
 _AI_SUPERVISOR_SKIP_ROUTES = ("conversational", "clarification", "error", "llm:", "deterministic:investigation_", "deterministic:test_log_problem",
-                              "deterministic:relval_exception_message", "deterministic:error_line_github")
+                              "deterministic:relval_exception_message", "deterministic:error_line_github", "deterministic:latest_pr")
 _AI_SUPERVISOR_MAX_QUESTION = 600  # a paste, not a question
 _ai_supervisor_history: dict[str, list[dict]] = {}
 
@@ -22816,7 +22824,7 @@ def _bare_stamp_in_session_series(question: str, session_id: str) -> str:
 
 def _chat(req: ChatRequest):
     sid = req.session_id or str(uuid.uuid4())
-    original_question = _with_full_arch_name(req.question)
+    original_question = _with_full_arch_name(_DATA_PLACE_RE.sub(r"\1", req.question))
     original_question = _bare_stamp_in_session_series(original_question, sid)
     # "the IB before <tag>" is the previous build, a fact to look up (found 2026-11-11, item R2: answered for the named build itself)
     question = _resolve_relative_builds(_normalize_deterministic_question(original_question))
