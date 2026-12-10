@@ -54,6 +54,7 @@ from server.pr_cause import answered_paste as pr_cause_answered_paste, cause_ans
 from server.question_catalog import KNOWN_QUESTIONS  # noqa: E402
 from server import test_log_ingest  # noqa: E402
 from graph.analytics import _github_data_reach, default_ib, neighbour_build, newest_complete_primary, partial_builds, pr_files, pr_origin, relval_counts  # noqa: E402
+from graph.github_reader import read_github_item, read_pr_changes  # noqa: E402
 from server import answer_stats, investigation  # noqa: E402
 from server.agent import (  # noqa: E402
     ANSWER_DEADLINE,
@@ -175,6 +176,7 @@ _last_issue_contexts: dict[str, int] = {}
 # the previous answered turn per session, for short follow-ups ("who wrote it?", "and in the CLANG one?")
 _turn_memory: dict[str, dict[str, str]] = {}
 _llm_client = None
+TOOLS.update(read_github_item=read_github_item, read_pr_changes=read_pr_changes)  # avoids a circular import
 _pipeline: LogRAGPipeline | None = None
 _retriever: HybridRetriever | None = None
 # Router-shadow logging is purely a background comparison (never used to

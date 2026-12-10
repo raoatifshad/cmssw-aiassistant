@@ -578,6 +578,10 @@ class KGChatSession:
             return json.dumps({"error": f"unknown tool: {name}"})
         try:
             result = fn(**args)
+            if name == "read_github_item":
+                count("github_items")
+            elif name == "read_pr_changes" and result.get("status") == "ok":
+                count("patch_files")
             return json.dumps(result, default=str)
         except Exception as e:
             return json.dumps({"error": str(e)})
