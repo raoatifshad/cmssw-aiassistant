@@ -58,6 +58,7 @@ from graph.github_reader import read_github_item, read_pr_changes  # noqa: E402
 from server import answer_stats, cause_pipeline, investigation  # noqa: E402
 from server.agent import (  # noqa: E402
     ANSWER_DEADLINE,
+    seconds_left,
     parse_json_reply,
     judge_answer_fit,
     route_to_known_question,
@@ -22291,6 +22292,8 @@ def _shift_direct_answer(question: str, sid: str) -> tuple[str, str] | None:
 
 # CHAT_ANSWER_TIME_LIMIT_S must stay below the web front's proxy timeout
 AI_TIME_LIMIT_S = float(os.environ.get("CHAT_AI_TIME_LIMIT_S") or 90)
+# for a better answer than the one the rules already have
+AI_SECOND_TRY_LIMIT_S = float(os.environ.get("CHAT_AI_SECOND_TRY_LIMIT_S") or 30)
 ANSWER_TIME_LIMIT_S = float(os.environ.get("CHAT_ANSWER_TIME_LIMIT_S") or 150)
 # the rules' answer, while the AI may still check or replace it
 _ANSWER_SO_FAR: contextvars.ContextVar[list | None] = contextvars.ContextVar("answer_so_far", default=None)
@@ -22749,6 +22752,8 @@ def _ai_supervise(req: ChatRequest, first: "ChatResponse", sid: str, history: li
                 print(f"AI supervisor: kept {first.route} for {question[:80]!r}: the only complaint is its length ({verdict['problem']})")
                 return first, ""
             print(f"AI supervisor: {first.route} doesn't fit {question[:80]!r}: {verdict['problem']}")
+            if seconds_left() is not None:
+                ANSWER_DEADLINE.set(min(ANSWER_DEADLINE.get(), time.monotonic() + AI_SECOND_TRY_LIMIT_S))
     routed = _ai_routed(question, history)
     standalone, known = routed["standalone"], routed["known"]
     if known and _known_question_invents(known, question, history):
