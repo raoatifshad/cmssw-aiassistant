@@ -54,7 +54,7 @@ from server.pr_cause import answered_paste as pr_cause_answered_paste, cause_ans
 from server.question_catalog import KNOWN_QUESTIONS  # noqa: E402
 from server import test_log_ingest  # noqa: E402
 from graph.analytics import _github_data_reach, default_ib, neighbour_build, newest_complete_primary, partial_builds, pr_files, pr_origin, relval_counts  # noqa: E402
-from server import answer_stats  # noqa: E402
+from server import answer_stats, investigation  # noqa: E402
 from server.agent import (  # noqa: E402
     ANSWER_DEADLINE,
     parse_json_reply,
@@ -10704,6 +10704,9 @@ def _ai_checked_lines(items: list[dict], checked: dict[str, dict], what: str, as
                 single.append(bool(entry.get("single")))
         else:
             unchecked.append(item)
+    for item, _reason in groups["same"]:
+        if item.get("repo") in (None, "cmssw") and item.get("number"):
+            investigation.found("reported_in" if item["kind"] == "Issue" else "same_problem_pr", item["number"], item["kind"], "github_matching")
     lines = []
     if groups["same"]:
         lines.append(f"**Looks reported: {len(groups['same'])} {what} look like this same problem.**")
@@ -22271,8 +22274,18 @@ def _chat_within_limit(req: ChatRequest) -> "ChatResponse":
     started = time.monotonic()
     ANSWER_DEADLINE.set(started + AI_TIME_LIMIT_S)
     stats = answer_stats.start()
+    investigation.start_answer()
     try:
+        if req.session_id:
+            step = investigation.on_question(req.session_id, req.question)
+            if step["clarify"]:
+                return _chat_response(req.session_id, req.question, step["clarify"], "clarification:investigation")
+            if step.get("chosen"):
+                _session_pastes[req.session_id] = step["chosen"]
+                req = req.model_copy(update={"question": step["question"]})
         response = _ai_supervised_chat(req) if AI_SUPERVISOR_ENABLED and _llm_client is not None else _chat(req)
+        if req.session_id:
+            _keep_investigation_facts(req.session_id, response)
         print(f"answer stats: {getattr(response, 'route', '?')}, {time.monotonic() - started:.1f} s, {answer_stats.summary(stats)}")
         return _with_suggestions(response)
     except Exception:
@@ -22283,6 +22296,19 @@ def _chat_within_limit(req: ChatRequest) -> "ChatResponse":
             answer=("Something went wrong while looking this up, sorry -- the error is logged. Please try again or "
                     "rephrase, e.g. name the IB tag, workflow number or PR number directly."),
             session_id=sid, route="error", citations=[], github_matches=None, actions=_CAPABILITY_ACTIONS)
+
+
+def _keep_investigation_facts(sid: str, response: "ChatResponse") -> None:
+    """Keeps what this answer found about the active investigation."""
+    try:
+        investigation.keep_findings(sid)
+        if getattr(response, "route", "").endswith("deterministic:pr_cause"):
+            from server.pr_cause import _state as cause_state
+            top = (cause_state.get(sid) or {}).get("top")
+            if top:
+                investigation.record(sid, "possibly_exposed_by", top, "PR", "ib_window")
+    except Exception as exc:
+        print(f"WARNING: investigation facts not kept: {exc}")
 
 
 def _with_suggestions(response: ChatResponse) -> ChatResponse:
@@ -22608,6 +22634,10 @@ def _ai_routed(question: str, history: list[dict]) -> dict:
 def _ai_supervise(req: ChatRequest, first: "ChatResponse", sid: str, history: list[dict]) -> tuple["ChatResponse", str]:
     """(the answer to show, how the question was read if not as asked)."""
     question = req.question
+    focus = investigation.focus_text(sid) if investigation.is_follow_up(question) else None
+    if focus:
+        # the error being investigated
+        history = history + [{"question": "(what this conversation is investigating)", "answer": focus}]
     nothing_yet = first.route == _NEEDS_AI_ROUTE
     scope_problem = None
     word_search_dead_end = False
