@@ -13,6 +13,7 @@
                                latest.txt moved -> build_graph.py --github-issues, then
                                ingest_github_patches.py (never --reconcile), then
                                check_github_import.py: every item must be in the graph
+  00:30 and 12:30   commands   repeated workflow command rows deleted (compact_workflow_commands.py)
   at start          warmup     reads the RelVals, unit tests and test-log problems once, so
                                the first wide question after a restart is not read from disk
 
@@ -311,13 +312,18 @@ def job_testlogs(state: dict) -> str:
     return result
 
 
+def job_commands() -> str:
+    out = run([PY, "ingestion/compact_workflow_commands.py", "--apply"], 2 * 3600).strip().splitlines()
+    return out[-1] if out else "done"
+
+
 def job_warmup() -> str:
     run([PY, "ingestion/warm_page_cache.py"], timeout_s=30 * 60)
     return "page cache warmed"
 
 
 # warmup is not a refresh step: main() runs it once at start, `--once warmup` by hand
-REFRESH_JOBS = {"cmsrepo": job_cmsrepo, "exceptions": job_exceptions, "docs": job_docs, "warmup": job_warmup}
+REFRESH_JOBS = {"cmsrepo": job_cmsrepo, "exceptions": job_exceptions, "docs": job_docs, "commands": job_commands, "warmup": job_warmup}
 
 
 # ---------------------------------------------------------------- schedule

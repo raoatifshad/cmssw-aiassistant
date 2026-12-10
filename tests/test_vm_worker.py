@@ -310,6 +310,14 @@ class GithubTests(unittest.TestCase):
         self.assertNotIn("imported_latest", state["github"])
 
 
+class CommandsTests(unittest.TestCase):
+    def test_the_count_goes_into_the_status_and_it_only_runs_when_listed(self):
+        with patch.object(worker, "run", return_value="note\n120 repeated workflow commands deleted, 30 kept\n") as run:
+            self.assertEqual(worker.REFRESH_JOBS["commands"](), "120 repeated workflow commands deleted, 30 kept")
+        self.assertEqual(run.call_args.args[0][1:], ["ingestion/compact_workflow_commands.py", "--apply"])
+        self.assertNotIn("commands", worker.REFRESH_STEPS)
+
+
 class RunTests(unittest.TestCase):
     def test_a_failure_says_the_last_output_line(self):
         with self.assertRaisesRegex(worker.StepFailed, "exit 1: .* -- the reason"):
