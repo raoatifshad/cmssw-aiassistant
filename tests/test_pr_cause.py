@@ -68,7 +68,7 @@ class P1Tests(unittest.TestCase):
         failure = {"first_bad": _GOOD, "last_good": None, "first_run": True, "still_failing": False, "newest": _BAD, "arch": "el9_amd64_gcc14",
                    "subject": "unit tests of `Some/Pkg`", "error": None, "names": ["BTLBaseRecHitSoAProducer"], "packages": []}
         answer = self._ask(failure, _PRS)
-        self.assertNotIn("Most likely", answer)
+        self.assertNotIn("Possibly exposed by", answer)
         self.assertIn("Possible match, the real start is older than our data: PR #51861", answer)
         self.assertNotIn("Failing in every imported build", answer)
         self.assertIn("passes again in `" + _BAD + "`", answer)
@@ -93,7 +93,7 @@ class CauseAnswerTests(unittest.TestCase):
     def test_the_pr_whose_files_carry_the_error_name_comes_first_with_the_others_listed(self):
         answer, lookup = self._ask("which PR caused workflow 36434.0 to fail?")
         self.assertEqual(lookup.call_args[0][0], "36434.0")
-        self.assertIn("**Most likely: PR #51861**", answer)
+        self.assertIn("**Possibly exposed by: PR #51861**", answer)
         self.assertIn("BTLBaseRecHitSoAProducerAlgo.h", answer)
         self.assertIn("touched nothing that matches: #52397, #52116", answer)
         self.assertIn("Files are unknown for 1", answer)
@@ -103,7 +103,7 @@ class CauseAnswerTests(unittest.TestCase):
     def test_no_pr_with_matching_files_says_so_and_names_none(self):
         answer, _ = self._ask("which PR broke workflow 36434.0?", rows=[_PRS[0], _PRS[2]])
         self.assertIn("**No clear candidate:**", answer)
-        self.assertNotIn("Most likely", answer)
+        self.assertNotIn("Possibly exposed by", answer)
         self.assertIsNone(pr_cause._state[self.sid]["top"])
 
     def test_it_after_a_workflow_question_uses_that_workflow(self):
@@ -168,13 +168,13 @@ class NewWorkflowAndPasteTests(unittest.TestCase):
         self.assertIn("is new there", answer)
         self.assertIn("**Possible lead: PR #52278**", answer)
         self.assertIn("relval_Run4.py", answer)
-        self.assertNotIn("Most likely", answer)
+        self.assertNotIn("Possibly exposed by", answer)
         self.assertIn("not proof", answer)
 
     def test_a_pr_touching_a_file_named_in_the_error_still_comes_first(self):
         named = {**self._OTHER, "number": 52700, "patch_status": "ok", "files": ["src/SimFastTiming/Producers/MtdSimLayerClusterProducer.cc"]}
         answer = self._ask([self._DEFINES, named])
-        self.assertIn("**Most likely: PR #52700**", answer)
+        self.assertIn("**Possibly exposed by: PR #52700**", answer)
         self.assertIn("Also related: PR #52278", answer)
 
     def test_the_paste_is_matched_on_its_names_not_only_the_generic_wording(self):
@@ -221,7 +221,7 @@ class PasteWithCauseQuestionTests(unittest.TestCase):
             answer = pr_cause.cause_answer(_ERR + "\nwhich PR caused this?", "pr-cause-paste-ask")
         self.assertIn("BTLBaseRecHitSoAProducer", lookup.call_args[0][0])
         subject.assert_not_called()
-        self.assertIn("**Most likely: PR #51861**", answer)
+        self.assertIn("**Possibly exposed by: PR #51861**", answer)
 
     def test_files_of_a_workflow_definition_lead_say_why_not_a_bare_no(self):
         sid = "pr-cause-defines-files"
@@ -268,3 +268,33 @@ class SessionPasteAfterCauseTests(unittest.TestCase):
         with patch.object(pr_cause, "_run", return_value=[]):
             failure = pr_cause._paste_failure("Looking for type: std::vector<io_v1::MtdSimLayerCluster>\nproductInstanceName: MergedMtdTruthLC", None)
         self.assertIn("MergedMtdTruthLC", failure["paste"])
+
+
+class CauseIntentTests(unittest.TestCase):
+    """Cause, exposure, fix and source location are different questions: only the first two go to the IB-window rule."""
+
+    def test_cause_and_exposure_phrasings(self):
+        for q in ["which code caused this exception?", "what code introduced this problem?", "which PR exposed this failure?",
+                  "which change introduced it?", "which commit introduced this?", "what is the root cause?", "root-cause of this crash?",
+                  "which PR caused workflow 36434.0 to fail?", "what caused it?"]:
+            self.assertTrue(pr_cause.CAUSE_RE.search(q), q)
+
+    def test_fix_and_location_questions_are_not_cause_questions(self):
+        for q in ["which PR fixed it?", "which commit fixed it?", "is it fixed?", "where is the problematic configuration?",
+                  "which code was changed by the fix?", "what code did that PR touch?"]:
+            self.assertFalse(pr_cause.CAUSE_RE.search(q), q)
+
+
+class NoWindowTests(unittest.TestCase):
+    def test_a_paste_with_no_failing_build_names_no_prs(self):
+        failure = {"subject": "the pasted error", "names": ["Pythia8HadronizerFilter", "LHERunInfoProduct"], "packages": [],
+                   "error": None, "no_window": True, "paste": "x"}
+        with patch.object(pr_cause, "_subject", return_value=failure), patch.object(pr_cause, "_rank") as rank, \
+                patch.object(pr_cause, "_recent_prs") as recent:
+            answer = pr_cause.cause_answer("which code caused this exception?", "no-window-1")
+        rank.assert_not_called()
+        recent.assert_not_called()
+        self.assertIn("**No IB window found:**", answer)
+        self.assertIn("`LHERunInfoProduct`", answer)
+        self.assertNotRegex(answer, r"#\d{4,}")
+        self.assertIsNone(pr_cause._state["no-window-1"]["top"])

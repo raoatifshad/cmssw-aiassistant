@@ -12,6 +12,8 @@ import json
 import os
 import re
 import sys
+import threading
+import time
 import uuid
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait as _wait_futures
 from datetime import datetime, timedelta, timezone
@@ -33,7 +35,7 @@ from tools import (  # noqa: E402
     top_packages_by_warnings,
     TOOLS, GRAPH_SCHEMA, _ib_sort_key, count_warnings_by_package, diff_warnings, find_prs_before_ib,
     find_prs_merged_between,
-    find_prs_for_error, get_exit_code_names, get_failing_relvals, get_failing_unittests,
+    find_prs_for_error, issue_fix_links, get_exit_code_names, get_failing_relvals, get_failing_unittests,
     get_relval_exception_evidence, get_relval_recurrence, get_relval_workflow_ids, get_shift_summary,
     get_unittest_names, relval_failure_architectures, search_concepts, search_issues_by_text,
     search_workflow_ids, store_shift_summary, top_recurring_relval_failures,
@@ -52,7 +54,10 @@ from server.pr_cause import answered_paste as pr_cause_answered_paste, cause_ans
 from server.question_catalog import KNOWN_QUESTIONS  # noqa: E402
 from server import test_log_ingest  # noqa: E402
 from graph.analytics import _github_data_reach, default_ib, neighbour_build, newest_complete_primary, partial_builds, pr_files, pr_origin, relval_counts  # noqa: E402
+from graph.github_reader import read_github_item, read_pr_changes  # noqa: E402
+from server import answer_stats, cause_pipeline, investigation  # noqa: E402
 from server.agent import (  # noqa: E402
+    ANSWER_DEADLINE,
     parse_json_reply,
     judge_answer_fit,
     route_to_known_question,
@@ -170,7 +175,12 @@ _pasted_exception_search_contexts: dict[str, dict[str, int | str]] = {}
 _last_issue_contexts: dict[str, int] = {}
 # the previous answered turn per session, for short follow-ups ("who wrote it?", "and in the CLANG one?")
 _turn_memory: dict[str, dict[str, str]] = {}
+# chats in the order they were last used, and when a chat was cleared (ids only)
+_recent_sessions: dict[str, None] = {}
+_cleared_sessions: dict[str, float] = {}
+_recent_sessions_lock = threading.Lock()
 _llm_client = None
+TOOLS.update(read_github_item=read_github_item, read_pr_changes=read_pr_changes)  # avoids a circular import
 _pipeline: LogRAGPipeline | None = None
 _retriever: HybridRetriever | None = None
 # Router-shadow logging is purely a background comparison (never used to
@@ -444,11 +454,14 @@ def _log_router_shadow_decision(
     nothing here needs to finish before the response does."""
     if not ROUTER_SHADOW_ENABLED or _llm_client is None:
         return
+    started = time.monotonic()
     try:
         capability_names = [c.name for c in _request_planner.capabilities if not c.llm_only]
         llm_result = propose_capability_classification(_llm_client, DEFAULT_MODEL, question, capability_names)
         llm_capability = (llm_result or {}).get("capability")
         llm_confidence = (llm_result or {}).get("confidence")
+        if _cleared_sessions.get(session_id, 0) > started:
+            return   # the chat was cleared meanwhile
         driver = get_driver()
         try:
             with driver.session() as session:
@@ -10615,8 +10628,8 @@ def _readings_in_time(paste: str, batches: list[list[dict]]) -> tuple[dict[str, 
     started = _time.monotonic()
     pool = ThreadPoolExecutor(max_workers=2 * len(batches))
     try:
-        review = [pool.submit(judge_github_matches, _llm_client, REVIEW_MODEL, paste, batch) for batch in batches]
-        primary = [pool.submit(judge_github_matches, _llm_client, DEFAULT_MODEL, paste, batch) for batch in batches]
+        review = [pool.submit(answer_stats.in_context(judge_github_matches), _llm_client, REVIEW_MODEL, paste, batch) for batch in batches]
+        primary = [pool.submit(answer_stats.in_context(judge_github_matches), _llm_client, DEFAULT_MODEL, paste, batch) for batch in batches]
     finally:
         pool.shutdown(wait=False)
 
@@ -10687,6 +10700,31 @@ def _github_item_line(item: dict) -> str:
     return f"- **{repo}{item['kind']} #{item['number']}** - {item['title']} ({status}; {opened}; {where})"
 
 
+def _fix_link_lines(issues: list[int], certain: bool = True) -> list[str]:
+    """Fix and origin PRs of these issues. certain=False: nothing is kept as a fact."""
+    if not issues:
+        return []
+    try:
+        links = issue_fix_links(issues)
+    except Exception as exc:
+        print(f"WARNING: fix links lookup failed: {exc}")
+        return []
+    lines = []
+    for link in links:
+        if link["link"] == "INTRODUCED":
+            role, word = "introduced_by", "named as the origin"
+        elif link["merged_at"]:
+            role, word = "fixed_by", "fixed by"
+        else:
+            role, word = "proposed_fix", "proposed fix"
+        if certain:
+            investigation.found(role, link["pr"], "PR", link["source"])
+        where = "an issue comment" if link["source"] == "issue_comment" else "the PR's text"
+        lines.append(f"- Issue #{link['issue']}, {word}: **PR #{link['pr']}** - {link['title']} ({_pr_status(link['merged_at'], link['state'])}); "
+                     f"{where} says: \"{link['evidence']}\"")
+    return ["\nFix and origin, as stated on GitHub" + ("" if certain else " (if it is the same problem)") + ":"] + lines if lines else []
+
+
 def _ai_checked_lines(items: list[dict], checked: dict[str, dict], what: str, ask: str) -> list[str]:
     """The verdict from reading the matches, with every checked one shown: a wrong "unrelated" stays visible."""
     groups: dict[str, list[tuple[dict, str]]] = {"same": [], "possible": [], "related": [], "unrelated": []}
@@ -10700,6 +10738,9 @@ def _ai_checked_lines(items: list[dict], checked: dict[str, dict], what: str, as
                 single.append(bool(entry.get("single")))
         else:
             unchecked.append(item)
+    for item, _reason in groups["same"]:
+        if item.get("repo") in (None, "cmssw") and item.get("number"):
+            investigation.found("reported_in" if item["kind"] == "Issue" else "same_problem_pr", item["number"], item["kind"], "github_matching")
     lines = []
     if groups["same"]:
         lines.append(f"**Looks reported: {len(groups['same'])} {what} look like this same problem.**")
@@ -10716,12 +10757,15 @@ def _ai_checked_lines(items: list[dict], checked: dict[str, dict], what: str, as
         lines.append(f"**No report of this same problem found.** The AI check read {read} text match(es) and none clearly looks like it.")
     for item, reason in groups["same"][:6]:
         lines.append(_github_item_line(item) + (f"\n  - _AI check: {reason}_" if reason else ""))
+    lines += _fix_link_lines([i["number"] for i, _ in groups["same"][:6] if i["kind"] == "Issue" and i.get("repo") in (None, "cmssw")])
     if groups["possible"]:
         if groups["same"]:
             lines.append("\nPossibly the same, " + ("only one AI check answered in time:" if all(single) else "the two AI checks disagree:" if not any(single)
                                                       else "the AI checks disagree or only one answered in time:"))
         for item, reason in groups["possible"][:6]:
             lines.append(_github_item_line(item) + (f"\n  - _One AI check says the same problem: {reason}_" if reason else ""))
+        if not groups["same"]:
+            lines += _fix_link_lines([i["number"] for i, _ in groups["possible"][:6] if i["kind"] == "Issue" and i.get("repo") in (None, "cmssw")], certain=False)
     if groups["related"]:
         lines.append("\nRelated, may be worth reading:")
         for item, reason in groups["related"][:4]:
@@ -10846,7 +10890,8 @@ _LOG_TEXT_RE = re.compile(r"exception of category|Exception Message|Traceback|==
 _REPORTED_FOLLOW_UP_RE = re.compile(r"^\s*(?:and\s+|also\s+|so\s+)?(?:(?:has|have|did|is|was|were|are|who|any|anyone|does|do|check)\b.*\b(?:it|this|that|one)|any\s+(?:open\s+)?(?:prs?|issues?|comments?|tickets?)|"
                                     r"(?:who\s+)?(?:reported|raised)(?:\s+already)?)\s*[?.!]*\s*$", re.IGNORECASE)
 _session_pastes: dict[str, str] = {}
-_SESSION_PASTE_KEEP_ROUTES = ("deterministic:github_reported", "deterministic:paste_follow_up", "llm:fix_draft")
+_SESSION_PASTE_KEEP_ROUTES = ("deterministic:github_reported", "deterministic:paste_follow_up", "llm:fix_draft", "llm:investigation_cause",
+                              "deterministic:investigation_cause", "deterministic:investigation_fix", "deterministic:investigation_fix_code")
 
 
 def _looks_like_error_text(text: str) -> bool:
@@ -22227,13 +22272,61 @@ def _shift_direct_answer(question: str, sid: str) -> tuple[str, str] | None:
     return None
 
 
+# CHAT_ANSWER_TIME_LIMIT_S must stay below the web front's proxy timeout
+AI_TIME_LIMIT_S = float(os.environ.get("CHAT_AI_TIME_LIMIT_S") or 90)
+ANSWER_TIME_LIMIT_S = float(os.environ.get("CHAT_ANSWER_TIME_LIMIT_S") or 150)
+# the rules' answer, while the AI may still check or replace it
+_ANSWER_SO_FAR: contextvars.ContextVar[list | None] = contextvars.ContextVar("answer_so_far", default=None)
+
+
 @app.post("/api/chat", response_model=ChatResponse)
 def chat(req: ChatRequest):
+    """Answers within ANSWER_TIME_LIMIT_S, with the answer found so far or a short message."""
+    so_far: list = []
+    context = contextvars.copy_context()
+    context.run(_ANSWER_SO_FAR.set, so_far)
+    box: dict = {}
+
+    def work() -> None:
+        box["response"] = context.run(_chat_within_limit, req)
+
+    thread = threading.Thread(target=work, name="chat-answer", daemon=True)
+    thread.start()
+    thread.join(ANSWER_TIME_LIMIT_S)
+    if "response" in box:
+        return box["response"]
+    print(f"WARNING: chat answer took over {ANSWER_TIME_LIMIT_S:.0f} s, stopped waiting: {req.question[:120]!r}")
+    if so_far:
+        return _with_suggestions(so_far[0])
+    return ChatResponse(
+        answer=(f"This question needs more time than the chat allows ({ANSWER_TIME_LIMIT_S:.0f} s), so I stopped. "
+                "Please ask a narrower question, e.g. name the issue, PR or workflow number directly."),
+        session_id=req.session_id or str(uuid.uuid4()), route="timeout", citations=[], github_matches=None,
+        actions=_CAPABILITY_ACTIONS)
+
+
+def _chat_within_limit(req: ChatRequest) -> "ChatResponse":
     """Never a bare HTTP 500 in the chat window: an unexpected error in one handler is logged
     and answered with a short message (found 2026-10-16: a closed DB session in one search
     helper failed the whole request)."""
+    started = time.monotonic()
+    ANSWER_DEADLINE.set(started + AI_TIME_LIMIT_S)
+    stats = answer_stats.start()
+    investigation.start_answer()
     try:
+        if req.session_id:
+            step = investigation.on_question(req.session_id, req.question)
+            if step["clarify"]:
+                return _chat_response(req.session_id, req.question, step["clarify"], "clarification:investigation")
+            if step.get("chosen"):
+                _session_pastes[req.session_id] = step["chosen"]
+                req = req.model_copy(update={"question": step["question"]})
         response = _ai_supervised_chat(req) if AI_SUPERVISOR_ENABLED and _llm_client is not None else _chat(req)
+        if req.session_id:
+            _keep_investigation_facts(req.session_id, response)
+        if getattr(response, "session_id", None):
+            _used_now(response.session_id)
+        print(f"answer stats: {getattr(response, 'route', '?')}, {time.monotonic() - started:.1f} s, {answer_stats.summary(stats)}")
         return _with_suggestions(response)
     except Exception:
         import traceback
@@ -22243,6 +22336,25 @@ def chat(req: ChatRequest):
             answer=("Something went wrong while looking this up, sorry -- the error is logged. Please try again or "
                     "rephrase, e.g. name the IB tag, workflow number or PR number directly."),
             session_id=sid, route="error", citations=[], github_matches=None, actions=_CAPABILITY_ACTIONS)
+    finally:
+        if req.session_id and _cleared_sessions.get(req.session_id, 0) > started:
+            try:
+                _erase_chat(req.session_id)
+            except Exception as exc:
+                print(f"WARNING: could not clear persisted chat: {exc}")
+
+
+def _keep_investigation_facts(sid: str, response: "ChatResponse") -> None:
+    """Keeps what this answer found about the active investigation."""
+    try:
+        investigation.keep_findings(sid)
+        if getattr(response, "route", "").endswith("deterministic:pr_cause"):
+            from server.pr_cause import _state as cause_state
+            top = (cause_state.get(sid) or {}).get("top")
+            if top:
+                investigation.record(sid, "possibly_exposed_by", top, "PR", "ib_window")
+    except Exception as exc:
+        print(f"WARNING: investigation facts not kept: {exc}")
 
 
 def _with_suggestions(response: ChatResponse) -> ChatResponse:
@@ -22264,7 +22376,7 @@ def sample_questions():
 
 
 # already read by the LLM, or answers that aren't lookups: nothing for the supervisor to check
-_AI_SUPERVISOR_SKIP_ROUTES = ("conversational", "clarification", "error", "llm:", "deterministic:test_log_problem",
+_AI_SUPERVISOR_SKIP_ROUTES = ("conversational", "clarification", "error", "llm:", "deterministic:investigation_", "deterministic:test_log_problem",
                               "deterministic:relval_exception_message", "deterministic:error_line_github")
 _AI_SUPERVISOR_MAX_QUESTION = 600  # a paste, not a question
 _ai_supervisor_history: dict[str, list[dict]] = {}
@@ -22316,6 +22428,8 @@ def _ai_supervised_chat(req: ChatRequest):
         history = _ai_supervisor_history.get(req.session_id or "", [])
         first = _chat(req)
         sid = first.session_id
+        if _ANSWER_SO_FAR.get() is not None and first.route != _NEEDS_AI_ROUTE:
+            _ANSWER_SO_FAR.get().append(first)
         final, note = _ai_supervise(req, first, sid, history)
     finally:
         _NEEDS_AI_ONLY.reset(needs_ai_token)
@@ -22353,8 +22467,8 @@ def _preferred_in_time(what: str, call):
     if REVIEW_MODEL == DEFAULT_MODEL:
         return safe(DEFAULT_MODEL)
     started = _time.monotonic()
-    first = _QUICK_CHECK_POOL.submit(safe, DEFAULT_MODEL)
-    second = _QUICK_CHECK_POOL.submit(safe, REVIEW_MODEL)
+    first = _QUICK_CHECK_POOL.submit(answer_stats.in_context(safe), DEFAULT_MODEL)
+    second = _QUICK_CHECK_POOL.submit(answer_stats.in_context(safe), REVIEW_MODEL)
     _wait_futures([first, second], return_when=FIRST_COMPLETED)
     if not first.done():
         # REVIEW_MODEL is done: a usable reading gets DEFAULT_MODEL only the grace, an unusable one leaves DEFAULT_MODEL its own limit
@@ -22566,6 +22680,10 @@ def _ai_routed(question: str, history: list[dict]) -> dict:
 def _ai_supervise(req: ChatRequest, first: "ChatResponse", sid: str, history: list[dict]) -> tuple["ChatResponse", str]:
     """(the answer to show, how the question was read if not as asked)."""
     question = req.question
+    focus = investigation.focus_text(sid) if investigation.is_follow_up(question) else None
+    if focus:
+        # the error being investigated
+        history = history + [{"question": "(what this conversation is investigating)", "answer": focus}]
     nothing_yet = first.route == _NEEDS_AI_ROUTE
     scope_problem = None
     word_search_dead_end = False
@@ -22706,6 +22824,14 @@ def _chat(req: ChatRequest):
     conversational = _conversational_response(sid, original_question)
     if conversational:
         return conversational
+    # the investigated error, before the IB-window rule
+    try:
+        investigated = cause_pipeline.answer(original_question, sid, _llm_client, [DEFAULT_MODEL, REVIEW_MODEL], _pr_status, _github_export_note)
+    except Exception as exc:
+        print(f"WARNING: investigation answer failed: {exc}")
+        investigated = None
+    if investigated:
+        return _chat_response(sid, original_question, *investigated)
     # the demo's main chain (owner 2026-11-12): "which PR caused it?" -> "what code did that PR touch?", by rules (server/pr_cause.py); the AI path
     # took 80-95 s per turn and followed up on an unrelated PR (36434.0: #52397 instead of #51861, which touched BTLBaseRecHitSoAProducerAlgo.h)
     try:
@@ -23953,32 +24079,59 @@ def test_log_problems(
         raise HTTPException(422, str(exc))
 
 
+def _session_stores() -> list[dict]:
+    """Everything the server keeps in memory per chat."""
+    from server import github_ask, pr_cause
+    return [_sessions, _pr_contexts, _pending_ib_comparisons, _failed_relval_contexts, _pending_relval_scopes, _pending_unittest_scopes,
+            _pending_workflow_choices, _last_workflow_contexts, _last_capability_contexts, _pending_frequent_failure_scopes, _latest_ib_contexts,
+            _latest_ib_arch_contexts, _relval_exception_contexts, _pasted_exception_search_contexts, _last_issue_contexts, _turn_memory,
+            _default_tag_notes, _session_pastes, _workflow_newest_failing_tag, _last_failed_builds, _session_questions, _last_exception_answers,
+            _last_package_contexts, _last_series_compares, _ai_supervisor_history, _request_planner.pending,
+            github_ask._subjects, pr_cause._state, pr_cause.answered_paste]
+
+
+def _forget_in_memory(session_id: str) -> None:
+    for store in _session_stores():
+        store.pop(session_id, None)
+    investigation.forget(session_id)
+
+
+def _used_now(session_id: str) -> None:
+    """Keeps only the chats used last in memory."""
+    with _recent_sessions_lock:
+        _recent_sessions.pop(session_id, None)
+        _recent_sessions[session_id] = None
+        oldest = [next(iter(_recent_sessions))] if len(_recent_sessions) > investigation.MAX_SESSIONS else []
+        for old in oldest:
+            _recent_sessions.pop(old)
+    for old in oldest:
+        _forget_in_memory(old)
+
+
+def _erase_chat(session_id: str) -> None:
+    """The whole chat: memory, its messages, its routing records and their log."""
+    _forget_in_memory(session_id)
+    driver = get_driver()
+    try:
+        with driver.session() as session:
+            session.run("MATCH (chat:ChatSession {session_id:$session_id}) "
+                        "OPTIONAL MATCH (chat)-[:HAS_TURN|HAS_PLAN_DECISION|HAS_PENDING_PLAN]->(part) DETACH DELETE chat, part", session_id=session_id)
+            session.run("MATCH (pending:ChatPendingPlan {session_id:$session_id}) DETACH DELETE pending", session_id=session_id)
+            session.run("MATCH (log:RouterShadowLog {session_id:$session_id}) DETACH DELETE log", session_id=session_id)
+    finally:
+        driver.close()
+
+
 @app.delete("/api/chat/{session_id}")
 def reset(session_id: str):
-    _sessions.pop(session_id, None)
-    _pr_contexts.pop(session_id, None)
-    _pending_ib_comparisons.pop(session_id, None)
-    _failed_relval_contexts.pop(session_id, None)
-    _pending_relval_scopes.pop(session_id, None)
-    _pending_unittest_scopes.pop(session_id, None)
-    _pending_workflow_choices.pop(session_id, None)
-    _last_workflow_contexts.pop(session_id, None)
-    _pending_frequent_failure_scopes.pop(session_id, None)
-    _latest_ib_contexts.pop(session_id, None)
-    _relval_exception_contexts.pop(session_id, None)
-    _pasted_exception_search_contexts.pop(session_id, None)
+    with _recent_sessions_lock:
+        _recent_sessions.pop(session_id, None)
+        _cleared_sessions[session_id] = time.monotonic()   # a late answer must not bring the chat back
+        while len(_cleared_sessions) > investigation.MAX_SESSIONS:
+            _cleared_sessions.pop(next(iter(_cleared_sessions)))
     try:
-        driver = get_driver()
-        with driver.session() as session:
-            session.run(
-                "MATCH (chat:ChatSession {session_id:$session_id}) "
-                "OPTIONAL MATCH (chat)-[:HAS_TURN]->(turn:ChatTurn) "
-                "DETACH DELETE chat, turn",
-                session_id=session_id,
-            )
+        _erase_chat(session_id)
     except Exception as exc:
         print(f"WARNING: could not clear persisted chat: {exc}")
-    finally:
-        if "driver" in locals():
-            driver.close()
+        raise HTTPException(status_code=503, detail="The conversation could not be cleared, please try again.")
     return {"ok": True}

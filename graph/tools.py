@@ -158,6 +158,9 @@ EDGES:
     ((PR|Issue))-[:HAS_LABEL]->(Label)
     ((PR|Issue))-[:REFERENCES {source:'github_body'}]->((PR|Issue))
     (GitHubComment)-[:REFERENCES {source:'github_comment'}]->((PR|Issue))
+    (PR)-[:FIXES {source:'pr_body'|'issue_comment', evidence}]->(Issue)  -- the text names this PR as the fix (evidence = the sentence); only a proposed fix while PR.merged_at is null
+    (PR)-[:INTRODUCED {source:'issue_comment', evidence}]->(Issue)  -- an issue comment names this PR as the origin
+    (PR)-[:BACKPORT_OF {source:'pr_body', evidence}]->(PR)
     (PR)-[:MERGED_BEFORE]->(IB)
         — this PR was newly merged as of this IB build (the same "recently merged"
         list the CMSSDT dashboard shows per tag). Sourced from cms-sw.github.io's
@@ -1359,6 +1362,16 @@ def get_github_item_excerpts(items: list[dict], terms: list[str], chars: int = 7
             excerpts.append({"id": f"{label} #{item['number']}", "title": row[0]["title"], "description_start": " ".join(row[0]["body"][:250].split()),
                              "description_match": around(row[0]["body"]), "comment_matches": [around(c) for c in row[0]["comments"]]})
     return excerpts
+
+
+def issue_fix_links(issues: list[int]) -> list[dict]:
+    """PRs that GitHub text names as the fix or origin of these issues, with the sentence."""
+    return _run_query(
+        "MATCH (p:PR {repo:'cmssw'})-[r:FIXES|INTRODUCED]->(i:Issue {repo:'cmssw'}) WHERE i.number IN $issues "
+        "WITH i, p, type(r) AS link, collect({source:r.source, evidence:r.evidence}) AS said "
+        "RETURN i.number AS issue, link, p.number AS pr, p.title AS title, p.merged_at AS merged_at, p.github_state AS state, "
+        "said[0].source AS source, said[0].evidence AS evidence ORDER BY issue DESC, link, pr",
+        {"issues": issues})
 
 
 def find_prs_for_error(error: str, ib_tag: str | None = None, limit: int = 20) -> list[dict]:

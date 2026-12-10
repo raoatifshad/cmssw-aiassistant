@@ -40,7 +40,7 @@ class HelpAndSamplesTests(unittest.TestCase):
         labels = lambda route, answer: [s["label"] for s in ns(route, answer)]  # noqa: E731
         self.assertEqual(labels("deterministic:workflow_where", "Workflow `36434.0` is **now failing in 18 places**"),
                          ["Is it reported?", "Which PR caused it?"])
-        self.assertEqual(labels("deterministic:pr_cause", "**Most likely: PR #51861** - MTD"), ["What code did it touch?", "Is it reported?"])
+        self.assertEqual(labels("deterministic:pr_cause", "**Possibly exposed by: PR #51861** - MTD"), ["What code did it touch?", "Is it reported?"])
         self.assertEqual(labels("deterministic:pr_cause", "**No clear candidate:** none"), ["Is it reported?"])
         self.assertEqual(labels("ai_known:deterministic:github_reported", "Possibly reported"), ["Which PR caused it?"])
         self.assertEqual(labels("capability:unittest", "No failed unit-test packages were found for `CMSSW_20_1_X_2026-11-12-1100`."), [])
@@ -77,7 +77,7 @@ class ListedWorkflowsCauseTests(unittest.TestCase):
                 patch.object(pr_cause, "_window_prs", return_value=(prs, ["CMSSW_20_1_X_2026-11-06-1100"])):
             answer = pr_cause._multi_cause_answer(["36434.0", "36834.0"], None, "multi-cause")
         self.assertIn("`36434.0`, `36834.0`", answer)
-        self.assertIn("**Most likely: PR #51861**", answer)
+        self.assertIn("**Possibly exposed by: PR #51861**", answer)
         self.assertNotIn("#52397", answer)
         self.assertIn("not proof", answer)
         self.assertEqual(pr_cause._state["multi-cause"]["top"], 51861)
