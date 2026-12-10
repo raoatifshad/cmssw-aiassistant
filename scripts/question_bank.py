@@ -179,7 +179,7 @@ add("WF", "is 99999.99 a real workflow?", any=[r"no (record|result)", r"not (fou
 
 # ---------------------------------------------------------------- PR: pull requests
 for ask in ["what is the latest PR in the database?", "which is the newest PR you have in your database?", "what is the most recent pull request in the graph?"]:
-    add("PR", ask, all=[r"newest imported cmssw PR is \*\*#\d+"], none=[r"contains \"database\""])
+    add("PR", ask, all=[r"(?i)newest (?:imported cmssw )?PR(?![a-z])", r"\*\*(?:PR )?#\d+"], none=[r"contains \"database\""])
 add("PR", "what does PR 52223 do", all=[r"52223"], any=[r"edm::expected"])
 add("PR", "who authored PR 52223", all=[r"fwyzard"])
 add("PR", "which IB first has PR 52223?", all=[r"52223"], any=[r"first in `CMSSW_20_1_X_2026-11-02-1100`"])

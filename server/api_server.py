@@ -55,7 +55,7 @@ from server.question_catalog import KNOWN_QUESTIONS  # noqa: E402
 from server import test_log_ingest  # noqa: E402
 from graph.analytics import _github_data_reach, default_ib, neighbour_build, newest_complete_primary, partial_builds, pr_files, pr_origin, relval_counts  # noqa: E402
 from graph.github_reader import read_github_item, read_pr_changes  # noqa: E402
-from server import answer_stats, cause_pipeline, investigation  # noqa: E402
+from server import answer_stats, build_answers, build_form, cause_pipeline, github_ask, investigation, question_answers, question_form  # noqa: E402
 from server.agent import (  # noqa: E402
     ANSWER_DEADLINE,
     seconds_left,
@@ -22325,6 +22325,133 @@ def chat(req: ChatRequest):
         actions=_CAPABILITY_ACTIONS)
 
 
+# Plain build questions, and PR and issue questions, read into a form first: off, silent (only logged next to the current answer) or on
+QUESTION_FORM = os.environ.get("QUESTION_FORM", "off").strip().lower()
+_FORM_PAUSE_S, _FORM_MAX_FAILURES = 300, 3
+_form_failures = {"count": 0, "until": 0.0}
+
+
+def _read_form(question: str, before: dict | None = None) -> question_form.Reading:
+    """The form; after several failures in a row it isn't asked for a while, so nobody waits for it."""
+    if _llm_client is None or time.monotonic() < _form_failures["until"]:
+        return question_form.Reading("no_reply", reason="paused")
+    reading = question_form.read_continued(_llm_client, REVIEW_MODEL, question, before) if before else question_form.read(_llm_client, REVIEW_MODEL, question)
+    _form_failures["count"] = _form_failures["count"] + 1 if reading.kind == "no_reply" and reading.reason != "no readable reply" else 0
+    if _form_failures["count"] >= _FORM_MAX_FAILURES:
+        _form_failures.update(count=0, until=time.monotonic() + _FORM_PAUSE_S)
+    return reading
+
+
+def _form_text(reading: question_form.Reading, question: str) -> str | None:
+    return question_answers.answer(reading.form, question, pr_card=_pr_number_answer, issue_card=_issue_summary, fix_lines=_fix_link_lines, data_note=_github_export_note)
+
+
+def _build_form_text(question: str, sid: str) -> tuple[str, dict] | None:
+    """(answer, form with its tag) to a plain question about the failures of one build."""
+    before = build_form.last.pop(sid, None)
+    reading = build_form.read(question)
+    if reading.kind != "form" or not build_form.names_build(question):
+        if before:
+            reading = build_form.read_continued(question, before)
+        elif sid in _latest_ib_contexts or sid in _turn_memory:
+            return None   # the conversation says which build is meant
+    if reading.kind != "form":
+        return None
+    found = build_answers.answer(reading.form)
+    return (_with_partial_build_note(found[0], question), {**reading.form, "tag": found[1]}) if found else None
+
+
+def _build_form_response(req: ChatRequest) -> "ChatResponse | None":
+    sid = req.session_id or str(uuid.uuid4())
+    try:
+        if any(sid in store for store in _waiting_for_reply()):
+            return None
+        found = _build_form_text(req.question, sid)
+    except Exception as exc:
+        print(f"WARNING: build form failed: {exc}")
+        return None
+    if not found:
+        return None
+    text, form = found
+    _latest_ib_contexts[sid] = form["tag"]
+    build_form.last[sid] = form
+    question_form.last.pop(sid, None)   # "them" is now about this build
+    response = _chat_response(sid, req.question, text, f"deterministic:build_form_{form['subject']}")
+    _ai_supervisor_history[sid] = (_ai_supervisor_history.get(sid, []) + [{"question": req.question, "answer": text, "route": response.route}])[-4:]
+    return response
+
+
+def _waiting_for_reply() -> tuple[dict, ...]:
+    return (_request_planner.pending, _pending_ib_comparisons, _pending_relval_scopes, _pending_unittest_scopes, _pending_workflow_choices, _pending_frequent_failure_scopes)
+
+
+def _form_response(req: ChatRequest) -> tuple["ChatResponse | None", ChatRequest]:
+    """The answer from the form; or None and the question for the current chatbot, with "it" written out when the form knows the item."""
+    sid = req.session_id or str(uuid.uuid4())
+    question, item = req.question, None
+    try:
+        before = question_form.last.pop(sid, None)
+        reading = question_form.complete(sid, question)
+        if reading is None:
+            if any(sid in store for store in _waiting_for_reply()):
+                return None, req   # a reply to a question the chatbot asked
+            reading = _read_form(question, before)
+            if reading.kind == "question":
+                question = reading.question
+                item = re.search(r"\b(PR|Issue) (\d+)", question).groups()
+                question_form.last[sid] = {"form": {**question_form.DEFAULTS, "operation": "show", "number": int(item[1])}, "items": [item]}
+                reading = _read_form(question)
+        if reading.kind == "form" and reading.form["operation"] == "list" and re.fullmatch(r"\d+\.\d+", reading.form["topic"] or ""):
+            return None, req.model_copy(update={"question": question})   # a workflow: its own error is compared with the reports there
+        if reading.kind == "ask":
+            text = question_form.ask_back(sid, reading)
+        else:
+            text = _form_text(reading, question) if reading.kind == "form" else None
+    except Exception as exc:
+        print(f"WARNING: question form failed: {exc}")
+        return None, req
+    if not text:
+        return None, req.model_copy(update={"question": question})
+    response = _chat_response(sid, req.question, text, f"deterministic:form_{reading.form['operation']}" if reading.kind == "form" else "clarification:form")
+    _ai_supervisor_history[sid] = (_ai_supervisor_history.get(sid, []) + [{"question": req.question, "answer": text, "route": response.route}])[-4:]
+    if reading.kind == "form" and not item:
+        topic = reading.form["topic"]
+        if topic:   # "is there anything related to this?"
+            github_ask._subjects[sid] = {"names": [topic], "test": None, "history": None, "label": topic}
+        else:
+            github_ask._subjects.pop(sid, None)
+        items = list(dict.fromkeys(re.findall(r"(?:\*\*|## )(PR|Issue) #(\d+)", text)))
+        question_form.last[sid] = {"form": reading.form, "items": items[:20]}
+    return response, req
+
+
+def _log_silent_form(req: ChatRequest, response: "ChatResponse") -> None:
+    """What the form would have answered, stored with the chat so that clearing the chat removes it."""
+    try:
+        started = time.monotonic()
+        built = build_form.read(req.question)
+        if built.kind == "form" and build_form.names_build(req.question):
+            reading, text = built, (build_answers.answer(built.form) or ("",))[0]
+        else:
+            reading = _read_form(req.question)
+            if reading.kind == "other":
+                return
+            text = _form_text(reading, req.question) if reading.kind == "form" else reading.ask
+        driver = get_driver()
+        try:
+            with driver.session() as session:
+                session.run("CREATE (:QuestionFormLog {session_id:$sid, question:$question, kind:$kind, reason:$reason, form:$form, answer:$answer, current_route:$route, "
+                            "current_answer:$current, seconds:$seconds, created_at:datetime()})",
+                            sid=response.session_id, question=req.question, kind=reading.kind, reason=reading.reason, form=json.dumps(reading.form), answer=(text or "")[:2000],
+                            route=response.route, current=response.answer[:2000], seconds=round(time.monotonic() - started, 2))
+        finally:
+            driver.close()
+        if response.session_id in _cleared_sessions and _cleared_sessions[response.session_id] > started:
+            _erase_chat(response.session_id)
+    except Exception as exc:
+        print(f"WARNING: silent form not logged: {exc}")
+
+
 def _chat_within_limit(req: ChatRequest) -> "ChatResponse":
     """Never a bare HTTP 500 in the chat window: an unexpected error in one handler is logged
     and answered with a short message (found 2026-10-16: a closed DB session in one search
@@ -22341,7 +22468,13 @@ def _chat_within_limit(req: ChatRequest) -> "ChatResponse":
             if step.get("chosen"):
                 _session_pastes[req.session_id] = step["chosen"]
                 req = req.model_copy(update={"question": step["question"]})
-        response = _ai_supervised_chat(req) if AI_SUPERVISOR_ENABLED and _llm_client is not None else _chat(req)
+        response = _build_form_response(req) if QUESTION_FORM == "on" else None
+        if response is None and QUESTION_FORM == "on":
+            response, req = _form_response(req)
+        if response is None:
+            response = _ai_supervised_chat(req) if AI_SUPERVISOR_ENABLED and _llm_client is not None else _chat(req)
+            if QUESTION_FORM == "silent":
+                threading.Thread(target=_log_silent_form, args=(req, response), daemon=True).start()
         if req.session_id:
             _keep_investigation_facts(req.session_id, response)
         if getattr(response, "session_id", None):
@@ -24113,13 +24246,13 @@ def test_log_problems(
 
 def _session_stores() -> list[dict]:
     """Everything the server keeps in memory per chat."""
-    from server import github_ask, pr_cause
+    from server import pr_cause
     return [_sessions, _pr_contexts, _pending_ib_comparisons, _failed_relval_contexts, _pending_relval_scopes, _pending_unittest_scopes,
             _pending_workflow_choices, _last_workflow_contexts, _last_capability_contexts, _pending_frequent_failure_scopes, _latest_ib_contexts,
             _latest_ib_arch_contexts, _relval_exception_contexts, _pasted_exception_search_contexts, _last_issue_contexts, _turn_memory,
             _default_tag_notes, _session_pastes, _workflow_newest_failing_tag, _last_failed_builds, _session_questions, _last_exception_answers,
             _last_package_contexts, _last_series_compares, _ai_supervisor_history, _request_planner.pending,
-            github_ask._subjects, pr_cause._state, pr_cause.answered_paste]
+            question_form.pending, question_form.last, build_form.last, github_ask._subjects, pr_cause._state, pr_cause.answered_paste]
 
 
 def _forget_in_memory(session_id: str) -> None:
@@ -24150,6 +24283,7 @@ def _erase_chat(session_id: str) -> None:
                         "OPTIONAL MATCH (chat)-[:HAS_TURN|HAS_PLAN_DECISION|HAS_PENDING_PLAN]->(part) DETACH DELETE chat, part", session_id=session_id)
             session.run("MATCH (pending:ChatPendingPlan {session_id:$session_id}) DETACH DELETE pending", session_id=session_id)
             session.run("MATCH (log:RouterShadowLog {session_id:$session_id}) DETACH DELETE log", session_id=session_id)
+            session.run("MATCH (log:QuestionFormLog {session_id:$session_id}) DETACH DELETE log", session_id=session_id)
     finally:
         driver.close()
 

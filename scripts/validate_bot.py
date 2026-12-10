@@ -148,7 +148,7 @@ def build_scenarios(tag: str, arch: str) -> list[Scenario]:
         Scenario("relval workflow list, tag repeated same turn", [
             Turn(
                 f"can you give the workflow that are failing in relvals {tag}",
-                expect_contains=["Workflow ID"], alt_ok_contains=_RELVAL_SCOPE_ALT_OK,
+                expect_contains=["Workflow ID"], alt_ok_contains=_RELVAL_SCOPE_ALT_OK + ["| Failing RelVals |"],
             ),
         ]),
         Scenario("relval workflow list, tag carried from earlier turn", [
@@ -158,7 +158,7 @@ def build_scenarios(tag: str, arch: str) -> list[Scenario]:
             ),
             Turn(
                 "can you give the workflow that are failing",
-                expect_contains=["Workflow ID"], alt_ok_contains=_RELVAL_SCOPE_ALT_OK,
+                expect_contains=["Workflow ID"], alt_ok_contains=_RELVAL_SCOPE_ALT_OK + ["| Failing RelVals |"],
             ),
             Turn("workflow names", expect_contains=[]),
         ]),
@@ -186,8 +186,9 @@ def build_scenarios(tag: str, arch: str) -> list[Scenario]:
         # (126 of 128 clarifications in a replay of real sessions were this one,
         # asked back for a question that already said what it wanted).
         Scenario("category-less failure request answers every category, not a question back", [
-            Turn(f"failures for {tag}", expect_contains=["What's failing in", "RelVals", "Unit tests", "Build"]),
-            Turn("unit tests", expect_contains=["unit-test results"]),
+            Turn(f"failures for {tag}", expect_contains=["What's failing in", "RelVals", "Unit tests", "Build"],
+                 alt_ok_contains=["| Build | Failing RelVals | Failing unit tests |"]),
+            Turn("unit tests", expect_contains=["unit-test results"], alt_ok_contains=["| Failing unit tests |"]),
         ]),
         Scenario("workflow follow-ups keep the workflow", [
             Turn("why is workflow 512.0 failing on aarch64", expect_contains=["512.0", "aarch64"]),
@@ -199,7 +200,7 @@ def build_scenarios(tag: str, arch: str) -> list[Scenario]:
             # the latest IB often has no aarch64 build yet (10-15-0900 had only el9_amd64_gcc14):
             # saying so is the correct answer, not a routing dead end
             Turn("and on aarch64 only", expect_contains=["unit-test results", "aarch64"],
-                 alt_ok_contains=["has no imported `aarch64` build"]),
+                 alt_ok_contains=["has no imported `aarch64` build", "unit tests: no results yet"]),
         ]),
         Scenario("exit code meaning in all three forms", [
             Turn("what does exit code 65 mean", expect_contains=["OtherCMS"]),
@@ -332,7 +333,7 @@ def build_scenarios(tag: str, arch: str) -> list[Scenario]:
                  forbid_regex=[_CAUSED_BY_52278], must_not_contain=["This question needs more time"], max_seconds=150),
         ]),
         Scenario("PR/Issue ask about a named unit test, then 'related to this'", [
-            Turn('is there any issue or PR open for "testVolumes crashes"', expect_contains=["#51089", "Open: "]),
+            Turn('is there any issue or PR open for "testVolumes crashes"', expect_contains=["#51089"], expect_regex=[r"Open: |\(open, opened"]),
             Turn("did you find any issue or PR open related to this", expect_contains=["#51089"], must_not_contain=["Choose a scope"]),
         ]),
     ]

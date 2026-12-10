@@ -79,6 +79,7 @@ CHAT_TARGETS = [
     ("pending clarifications", "ChatPendingPlan", _OLD_SESSION + "MATCH (s)-[:HAS_PENDING_PLAN]->(n:ChatPendingPlan)"),
     ("chat sessions", "ChatSession", "MATCH (n:ChatSession) WHERE toString(n.updated_at) < $cutoff_iso"),
     ("router shadow logs", "RouterShadowLog", "MATCH (n:RouterShadowLog) WHERE toString(n.created_at) < $cutoff_iso"),
+    ("question form logs", "QuestionFormLog", "MATCH (n:QuestionFormLog) WHERE toString(n.created_at) < $cutoff_iso"),
 ]
 
 
