@@ -55,6 +55,7 @@ from server.question_catalog import KNOWN_QUESTIONS  # noqa: E402
 from server import test_log_ingest  # noqa: E402
 from graph.analytics import _github_data_reach, default_ib, neighbour_build, newest_complete_primary, partial_builds, pr_files, pr_origin, relval_counts  # noqa: E402
 from graph.github_reader import read_github_item, read_pr_changes  # noqa: E402
+from graph.tools import _run_query  # noqa: E402
 from server import answer_stats, build_answers, build_form, cause_pipeline, github_ask, investigation, question_answers, question_form  # noqa: E402
 from server.agent import (  # noqa: E402
     ANSWER_DEADLINE,
@@ -14067,6 +14068,39 @@ def _workflow_where_failing_answer(question: str, session_id: str) -> str | None
     return _workflow_across_builds_answer(workflow_id, question, session_id)
 
 
+_KIND_ASKED = ((re.compile(r"\btim(?:ed|ing|es)?[\s-]*outs?\b|\btimeouts?\b", re.IGNORECASE), [31744], "timed out (exit code 31744)"),
+               (re.compile(r"\bseg(?:mentation)?[\s-]*(?:fault|violation)\w*|\bsigsegv\b", re.IGNORECASE), [62720, 35584], "crashed with a segmentation fault"),
+               (re.compile(r"\bsigabrt\b|\babort\w*", re.IGNORECASE), [64000, 34304], "aborted"))
+_FOR_LONG_RE = re.compile(r"\bfor\s+(?:so\s+)?long\b|\bhow\s+long\b|\bsince\s+when\b|\bsince\s+how\s+long\b", re.IGNORECASE)
+
+
+def _with_workflow_leads(answer: str, question: str) -> str:
+    """One first sentence for what was asked: when it last failed in the way named ("why is 539.0 timing out?"), or since when it fails."""
+    workflow = re.search(r"(?<![\w.])(\d{1,8}\.\d{1,7})(?![\w]|\.\d)", question)
+    if not workflow:
+        return answer
+    lead = ""
+    for pattern, codes, said in _KIND_ASKED:
+        if not pattern.search(question):
+            continue
+        rows = _run_query("MATCH (r:RelVal {workflow_id:$w}) WHERE r.exitcode IN $codes AND NOT coalesce(r.known_error, false) "
+                          "RETURN r.ib_tag AS tag, r.arch AS arch", {"w": workflow.group(1), "codes": codes})
+        if not rows:
+            lead = f"**`{workflow.group(1)}` has not {said} in any imported build.**"
+        else:
+            stamps = sorted(r["tag"][-15:] for r in rows)
+            newest = max(rows, key=lambda r: (r["tag"][-15:], r["tag"]))
+            lead = (f"**`{workflow.group(1)}` {said} in {len(rows)} imported result(s), from builds of {stamps[0]} to {stamps[-1]}; "
+                    f"the newest is `{newest['tag']}` on `{newest['arch']}`.** Its current state is below.")
+        break
+    if not lead and _FOR_LONG_RE.search(question):
+        since = re.findall(r"^\|[^\n]*\|\s*failing\s*\|\s*`(CMSSW_\w+_\d{4}-\d\d-\d\d-\d{4})`\s*\|", answer, re.MULTILINE)
+        if since:
+            oldest = min(since, key=lambda tag: tag[-15:])
+            lead = f"**The longest current failure started in `{oldest}`** (each place with its start is in the table below)."
+    return f"{lead}\n\n{answer}" if lead else answer
+
+
 def _workflow_across_builds_answer(workflow_id: str, question: str, session_id: str) -> str:
     """The cross-build answer itself; also the fallback for "why is X failing" with no
     tag when the latest IB has no record of X yet (its RelVals land hours after the build)."""
@@ -19941,9 +19975,10 @@ def _workflow_identity_answer(question: str) -> str | None:
     name_of = re.search(r"\bname\s+of\s+(?:workflow\s+)?(\d{1,8}\.\d{1,7})\b", question, re.IGNORECASE)
     command = re.search(r"\b(?:what|which)\s+(?:is\s+the\s+)?command\s+(?:runs?|for|of)\s+(?:workflow\s+)?(\d{1,8}\.\d{1,7})\b|"
                         r"\bwhat\s+does\s+workflow\s+(\d{1,8}\.\d{1,7})\s+run\b", question, re.IGNORECASE)
-    if not name_of and not command:
+    purpose = re.search(r"\bwhat\s+(?:does|is)\s+(?:the\s+)?(?:relval\s+|workflow\s+|wf\s+)?(\d{1,8}\.\d{1,7})\s+(?:do|test|run\s+for|about|for)?\s*[?.!]*\s*$", question, re.IGNORECASE)
+    if not name_of and not command and not purpose:
         return None
-    wf = name_of.group(1) if name_of else next(g for g in command.groups() if g)
+    wf = name_of.group(1) if name_of else purpose.group(1) if purpose else next(g for g in command.groups() if g)
     prefix, _ = _series_prefix(question)
     driver = get_driver()
     try:
@@ -19960,6 +19995,9 @@ def _workflow_identity_answer(question: str) -> str | None:
     elsewhere = sorted({_workflow_base_name(r["name"]) for r in rows} - {_workflow_base_name(newest["name"])})
     if elsewhere:
         answer += f" The same number means something else in older releases: {', '.join(f'`{n}`' for n in elsewhere[:3])}."
+    if purpose:
+        answer += (" Only its name and results are imported, no description. `runTheMatrix.py -ne -l " + wf + "` in a CMSSW area prints its steps; "
+                   f"ask \"is {wf} failing?\" for its results.")
     if command:
         answer += f" The step commands aren't imported, only a hash of each. In a CMSSW area, `runTheMatrix.py -ne -l {wf}` prints them without running and `runTheMatrix.py -l {wf}` runs it."
     return answer
@@ -23343,11 +23381,11 @@ def _chat(req: ChatRequest):
 
     workflow_where_answer = _workflow_where_failing_answer(question, sid)
     if workflow_where_answer:
-        return _chat_response(sid, original_question, workflow_where_answer, "deterministic:workflow_where")
+        return _chat_response(sid, original_question, _with_workflow_leads(workflow_where_answer, question), "deterministic:workflow_where")
 
     workflow_why_answer = _workflow_why_failing_answer(question, sid)
     if workflow_why_answer:
-        return _chat_response(sid, original_question, workflow_why_answer, "deterministic:workflow_why")
+        return _chat_response(sid, original_question, _with_workflow_leads(workflow_why_answer, question), "deterministic:workflow_why")
 
     try:
         clang_text_answer = _clang_warning_text_answer(original_question)
