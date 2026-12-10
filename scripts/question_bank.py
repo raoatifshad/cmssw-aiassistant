@@ -289,6 +289,20 @@ add("MT", [fatal("LogicError", "Attempt to open output file before input file. P
 add("MT", ["latest IB", "is it fully imported?"], any=[r"not imported|partial|not in yet|imported"])
 add("MT", ["compare the last two IBs", "only aarch64"], all=[r"aarch64"])
 
+# ---------------------------------------------------------------- FU: follow-ups on a reported, fixed error
+EC = ("----- Begin Fatal Exception 26-Sep-2026 07:08:18 CEST-----------------------\n"
+      "An exception of category 'EventCorruption' occurred while\n   [0] Processing global begin Run run: 1\n"
+      "   [1] Calling method for module Pythia8HadronizerFilter/'generator'\nException Message:\nNo LHERunInfoProduct present\n"
+      "----- End Fatal Exception -------------------------------------------------")
+EC_ASK = EC + "\nis this reported anywhere as issue or PR?"
+NOT_THE_CAUSE = r"(?:caused|introduced)\s+by\s+(?:PR\s+)?#52004|#52004[^\n]{0,40}\b(?:caused|introduced)\b"
+add("FU", EC_ASK, all=[r"#52002"])
+for ask in ["which code caused this exception?", "what code introduced this problem?", "which PR exposed this failure?", "what is the root cause?"]:
+    add("FU", [EC_ASK, ask], none=[NOT_THE_CAUSE, r"came back empty"])
+add("FU", [EC_ASK, "which PR fixed it?"], all=[r"#52004"], none=[NOT_THE_CAUSE])
+add("FU", [EC_ASK, "which file did the fix change?"], all=[r"WorkFlowRunner\.py"])
+add("FU", [EC_ASK, "which code caused this exception?", "and which PR fixed it?"], all=[r"#52004"])
+
 # ---------------------------------------------------------------- RB: robustness / phrasing
 add("RB", "relvsl faling in latst CLANG ib", any=[r"CLANG"])
 add("RB", "WHAT IS FAILING", any=[r"fail"])

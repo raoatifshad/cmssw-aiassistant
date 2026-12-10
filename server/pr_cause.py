@@ -18,7 +18,8 @@ import re
 from graph.tools import _ib_sort_key, get_driver
 
 CAUSE_RE = re.compile(
-    r"\b(?:which|what)\s+(?:pr|pull\s+request|change|commit|merge)s?\b[^?]{0,60}?\b(?:caus|broke|break|introduc|responsible|start|trigger)"
+    r"\b(?:which|what)\s+(?:pr|pull\s+request|change|commit|merge)s?\b[^?]{0,60}?\b(?:caus|broke|break|introduc|responsible|start|trigger|expos)"
+    r"|\b(?:which|what)\s+code\b[^?]{0,40}?\b(?:caus|broke|break|introduc|responsible|trigger|expos)|\broot[\s-]+cause\b"
     r"|\bwhat\s+(?:changed|was\s+merged|went\s+in|got\s+merged)\b[^?]{0,40}?\b(?:before|prior\s+to)\b[^?]{0,30}?\b(?:fail|broke|break|start)"
     r"|\bwhat\s+(?:caused|broke|introduced|triggered)\b|\bwho\s+broke\b|\bculprit\b|\b(?:pr|change)s?\s+(?:that|which)\s+(?:caused|broke|introduced)\b"
     r"|\bcaused\s+by\s+(?:a|which|what)\s+(?:pr|change)\b|\bresponsible\s+(?:pr|change)\b", re.IGNORECASE)
@@ -338,7 +339,7 @@ def _multi_cause_answer(ids: list[str], arch: str | None, sid: str) -> str | Non
     if not groups:
         return None
     order = sorted(groups.values(), key=lambda g: (g["top"] is None, g["failures"][0]["first_bad"][-15:]))
-    lines = [f"**Which PR may have caused them: the {len(ids)} failing workflow(s) of the previous answer**, each traced from where it started failing"
+    lines = [f"**PRs merged when they started failing: the {len(ids)} failing workflow(s) of the previous answer**, each traced from where it started failing"
              + (f" on `{arch}`" if arch else "") + ":"]
     for group in order:
         first = group["failures"][0]
@@ -356,7 +357,7 @@ def _multi_cause_answer(ids: list[str], arch: str | None, sid: str) -> str | Non
         top = group["top"]
         if top:
             label = ("Possible match" if not first.get("last_good") and not first.get("before")
-                     else "Possible lead" if _only_defines(top) else "Most likely")
+                     else "Possible lead" if _only_defines(top) else "Possibly exposed by")
             lines.append(f"  **{label}: PR #{top['number']}** - {top['title']} (merged {str(top.get('merged_at') or '')[:10]}): {_evidence(top)}")
         else:
             lines.append(f"  **No clear candidate:** none of the {len(group['ranked'])} PR(s) merged in that window touched a file named in its error.")
@@ -415,15 +416,19 @@ def cause_answer(question: str, sid: str) -> str | None:
         return (f"{failure['subject'][0].upper()}{failure['subject'][1:]} is not failing in the newest imported builds of its release series, "
                 "so there is no failure to trace to a PR. Name the build or architecture where you saw it fail.")
     try:
-        ranked, tags = _rank(failure)
+        ranked, tags = ([], []) if failure.get("no_window") else _rank(failure)
     except Exception as exc:
         print(f"WARNING: PR window lookup failed: {exc}")
         return None
     names, packages = failure.get("names") or [], failure.get("packages") or []
-    lines = [f"**Which PR may have caused it: {failure['subject']}**"]
+    lines = [f"**PRs merged when it started failing: {failure['subject']}**"]
     if failure.get("no_window"):
-        lines.append("I found no failing build with this error in the imported results, so there is no last-good/first-bad window. "
-                     f"Below: PRs merged into the newest release series in the last 14 days ({len(ranked)}), ranked by the files they touched.")
+        lines.append("**No IB window found:** no imported build failed with this error, so no PR can be tied to it by when it was merged. "
+                     "Ask \"is it reported?\" to find the GitHub issue and any fix.")
+        if names or packages:
+            lines.append("- Names in the error: " + ", ".join(f"`{n}`" for n in (names + packages)[:8]) + ".")
+        _state[sid] = {"top": None, "failure": failure, "names": names, "packages": packages, "candidates": []}
+        return "\n".join(lines)
     else:
         where = f" on `{failure['arch']}`" if failure.get("arch") else ""
         if failure.get("last_good"):
@@ -451,7 +456,7 @@ def cause_answer(question: str, sid: str) -> str | None:
     lines.append("")
     if top:
         evidence = _evidence(top)
-        label = "Possible match, the real start is older than our data" if old_start else "Possible lead" if _only_defines(top) else "Most likely"
+        label = "Possible match, the real start is older than our data" if old_start else "Possible lead" if _only_defines(top) else "Possibly exposed by"
         lines.append(f"**{label}: PR #{top['number']}** - {top['title']} (merged {str(top.get('merged_at') or '')[:10]}): {evidence}")
         others = [r for r in ranked[1:] if r["score"] > 0]
         for other in others[:3]:
@@ -496,7 +501,8 @@ def _evidence(row: dict) -> str:
 def _caveat(s) -> str:
     return ("_How this was found: the PRs merged into the builds between the last pass and the first failure, ranked by whether the files they "
             "touched carry names from the error or lie in the failing package. Timing and file names are evidence to check, not proof that a PR "
-            f"caused the failure. {s._github_export_note()}_")
+            "caused the failure: a PR from this window may have exposed a problem that an older change introduced. "
+            f"{s._github_export_note()}_")
 
 
 def files_answer(question: str, sid: str) -> str | None:

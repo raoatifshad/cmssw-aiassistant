@@ -310,7 +310,7 @@ def build_scenarios(tag: str, arch: str) -> list[Scenario]:
         # Owner's demo chain, found 2026-11-12: the AI path put an unrelated PR first and followed up on it (80-95 s a turn). Holds while
         # 36434.0 keeps failing since 11-06-1100 with the BTL plugin error; check the window if it stops.
         Scenario("failure -> which PR caused it -> what code did it touch", [
-            Turn("which PR caused workflow 36434.0 to fail?", expect_contains=["Most likely: PR #51861", "BTLBaseRecHitSoAProducer"]),
+            Turn("which PR caused workflow 36434.0 to fail?", expect_contains=["Possibly exposed by: PR #51861", "BTLBaseRecHitSoAProducer"]),
             Turn("what code did that PR touch?", expect_contains=["PR #51861", "Files matching the error"]),
         ]),
         # a pasted error that is reported and fixed, then its cause

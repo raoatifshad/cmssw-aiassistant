@@ -117,7 +117,7 @@ def next_suggestions(route: str, answer: str) -> list[dict]:
     if route.startswith(("clarification", "error", "conversational")) or not answer:
         return []
     if route.endswith("deterministic:pr_cause"):
-        return [_FILES, _REPORTED] if re.search(r"\*\*(?:Most likely|Possible match)", answer) else [_REPORTED]
+        return [_FILES, _REPORTED] if re.search(r"\*\*(?:Possibly exposed by|Possible match)", answer) else [_REPORTED]
     if route.endswith("pr_cause_files"):
         return [_REPORTED]
     if route.endswith("deterministic:github_reported"):
