@@ -28,6 +28,15 @@ class DataPlaceTests(unittest.TestCase):
                      "latest PR in the database code", "any open issue with database access?"):
             self.assertEqual(read_as(text), text)
 
+    def test_no_word_search_without_a_topic(self):
+        with patch.object(api_server, "get_driver") as driver:
+            for text in ("what is the oldest PR in the database?", "which PR do you have stored last", "list the most PRs"):
+                self.assertIsNone(api_server._topic_phrase_answer(text), text)
+            driver.assert_not_called()
+            api_server._topic_phrase_answer("PRs mentioning database")
+            api_server._topic_phrase_answer("is there any memory leak issue?")
+            self.assertGreaterEqual(driver.call_count, 2)
+
     def test_latest_pr_wordings(self):
         row = {"n": 7, "title": "t", "merged": None, "state": "open"}
         driver = MagicMock()

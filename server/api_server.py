@@ -9545,6 +9545,13 @@ merged merge today yesterday week weeks day days went into recently
 """.split())
 
 
+# left over from a question that names no topic
+_NO_TOPIC_WORDS = frozenset("""
+database db data graph system records stored available imported newest oldest first last most many number count total
+list known made got caused linked you your my our we them they more other others ones thing things
+""".split())
+
+
 def _topic_words_in_title_answer(topic_words: list[str], phrase: str) -> str | None:
     """Issues/PRs whose title has all, or all but one, of the topic words in any order: "pytorch
     rocm libraries" -> Issue #51822 "... fails to load pytorch rocm and cuda libs ...", "LST+mkFit
@@ -9585,6 +9592,8 @@ def _topic_phrase_answer(question: str) -> str | None:
     words = re.findall(r"[A-Za-z0-9_+.-]+", question.lower())
     topic_words = [w for w in words if w not in _TOPIC_STOP_WORDS]
     if not 1 <= len(topic_words) <= 4:
+        return None
+    if _NO_TOPIC_WORDS.issuperset(topic_words) and not re.search(r"\b(?:about|mention\w*|regarding|contain\w*|related)\b", question, re.IGNORECASE):
         return None
     phrase = " ".join(topic_words)
     if len(phrase) < 6:
