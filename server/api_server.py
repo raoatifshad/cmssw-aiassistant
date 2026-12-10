@@ -35,7 +35,7 @@ from tools import (  # noqa: E402
     top_packages_by_warnings,
     TOOLS, GRAPH_SCHEMA, _ib_sort_key, count_warnings_by_package, diff_warnings, find_prs_before_ib,
     find_prs_merged_between,
-    find_prs_for_error, get_exit_code_names, get_failing_relvals, get_failing_unittests,
+    find_prs_for_error, issue_fix_links, get_exit_code_names, get_failing_relvals, get_failing_unittests,
     get_relval_exception_evidence, get_relval_recurrence, get_relval_workflow_ids, get_shift_summary,
     get_unittest_names, relval_failure_architectures, search_concepts, search_issues_by_text,
     search_workflow_ids, store_shift_summary, top_recurring_relval_failures,
@@ -10691,6 +10691,31 @@ def _github_item_line(item: dict) -> str:
     return f"- **{repo}{item['kind']} #{item['number']}** - {item['title']} ({status}; {opened}; {where})"
 
 
+def _fix_link_lines(issues: list[int], certain: bool = True) -> list[str]:
+    """Fix and origin PRs of these issues. certain=False: nothing is kept as a fact."""
+    if not issues:
+        return []
+    try:
+        links = issue_fix_links(issues)
+    except Exception as exc:
+        print(f"WARNING: fix links lookup failed: {exc}")
+        return []
+    lines = []
+    for link in links:
+        if link["link"] == "INTRODUCED":
+            role, word = "introduced_by", "named as the origin"
+        elif link["merged_at"]:
+            role, word = "fixed_by", "fixed by"
+        else:
+            role, word = "proposed_fix", "proposed fix"
+        if certain:
+            investigation.found(role, link["pr"], "PR", link["source"])
+        where = "an issue comment" if link["source"] == "issue_comment" else "the PR's text"
+        lines.append(f"- Issue #{link['issue']}, {word}: **PR #{link['pr']}** - {link['title']} ({_pr_status(link['merged_at'], link['state'])}); "
+                     f"{where} says: \"{link['evidence']}\"")
+    return ["\nFix and origin, as stated on GitHub" + ("" if certain else " (if it is the same problem)") + ":"] + lines if lines else []
+
+
 def _ai_checked_lines(items: list[dict], checked: dict[str, dict], what: str, ask: str) -> list[str]:
     """The verdict from reading the matches, with every checked one shown: a wrong "unrelated" stays visible."""
     groups: dict[str, list[tuple[dict, str]]] = {"same": [], "possible": [], "related": [], "unrelated": []}
@@ -10723,12 +10748,15 @@ def _ai_checked_lines(items: list[dict], checked: dict[str, dict], what: str, as
         lines.append(f"**No report of this same problem found.** The AI check read {read} text match(es) and none clearly looks like it.")
     for item, reason in groups["same"][:6]:
         lines.append(_github_item_line(item) + (f"\n  - _AI check: {reason}_" if reason else ""))
+    lines += _fix_link_lines([i["number"] for i, _ in groups["same"][:6] if i["kind"] == "Issue" and i.get("repo") in (None, "cmssw")])
     if groups["possible"]:
         if groups["same"]:
             lines.append("\nPossibly the same, " + ("only one AI check answered in time:" if all(single) else "the two AI checks disagree:" if not any(single)
                                                       else "the AI checks disagree or only one answered in time:"))
         for item, reason in groups["possible"][:6]:
             lines.append(_github_item_line(item) + (f"\n  - _One AI check says the same problem: {reason}_" if reason else ""))
+        if not groups["same"]:
+            lines += _fix_link_lines([i["number"] for i, _ in groups["possible"][:6] if i["kind"] == "Issue" and i.get("repo") in (None, "cmssw")], certain=False)
     if groups["related"]:
         lines.append("\nRelated, may be worth reading:")
         for item, reason in groups["related"][:4]:

@@ -112,6 +112,8 @@ def on_question(sid: str, question: str) -> dict:
         new = [n for n in numbers if n not in known]
         if new:
             state["active"], state["ambiguous"] = _new(state, turn, focus=new[0], error={}), []
+        elif not numbers and not is_follow_up(question):
+            state["active"], state["ambiguous"], state["pending"] = None, [], None   # another subject
         return {"turn": turn, "clarify": None, "question": question}
 
 

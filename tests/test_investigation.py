@@ -73,6 +73,23 @@ class FocusTests(unittest.TestCase):
         self.assertNotEqual(inv.active(self.sid)["id"], first)
         self.assertEqual(inv.active(self.sid)["focus"], 52744)
 
+    def test_another_subject_leaves_the_old_error(self):
+        for other in ("what is the latest IB?", "where is 38634.99 failing?"):
+            inv.on_question(self.sid, EC + "\nis this reported?")
+            inv.on_question(self.sid, other)
+            inv.on_question(self.sid, "what caused it?")
+            self.assertIsNone(inv.active(self.sid), other)
+
+    def test_the_cause_rule_still_knows_the_error_without_the_session_paste(self):
+        from unittest.mock import patch
+        from server import api_server, pr_cause
+        inv.on_question(self.sid, EC + "\nis this reported?")
+        inv.on_question(self.sid, "which PR fixed it?")
+        api_server._session_pastes.pop(self.sid, None)
+        with patch.object(pr_cause, "_paste_failure", return_value={"x": 1}) as failure:
+            self.assertEqual(pr_cause._subject("which code caused this exception?", self.sid), {"x": 1})
+        self.assertIn("No LHERunInfoProduct present", failure.call_args.args[0])
+
     def test_ambiguous_follow_up_asks_and_the_choice_answers_the_pending_question(self):
         inv.on_question(self.sid, MTD + "\n" + EC + "\nare these reported?")
         asked = inv.on_question(self.sid, "which code caused this?")

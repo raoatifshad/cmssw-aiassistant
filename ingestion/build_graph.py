@@ -1397,6 +1397,31 @@ def refresh_github_comment_references(driver):
             )
 
 
+def refresh_github_fix_links(driver):
+    """Rebuild the fix, origin and backport links."""
+    from github_links import links
+    rows: list[dict] = []
+    with driver.session() as session:
+        for item in session.run("MATCH (p:PR {repo:'cmssw'}) WHERE p.body IS NOT NULL OR p.title IS NOT NULL "
+                                "RETURN p.number AS number, coalesce(p.title, '') + '\\n' + coalesce(p.body, '') AS text"):
+            for kind, number, sentence in links(item["text"], "pr_body"):
+                if number != item["number"]:
+                    rows.append({"kind": kind, "pr": item["number"], "target": number, "source": "pr_body", "evidence": sentence, "comment": None})
+        for item in session.run("MATCH (i:Issue {repo:'cmssw'})-[:HAS_COMMENT]->(c:GitHubComment) RETURN i.number AS issue, c.key AS key, c.body AS body"):
+            for kind, number, sentence in links(item["body"], "issue_comment"):
+                rows.append({"kind": kind, "pr": number, "target": item["issue"], "source": "issue_comment", "evidence": sentence, "comment": item["key"]})
+        session.run("MATCH (:PR)-[r:FIXES|INTRODUCED|BACKPORT_OF]->() DELETE r")
+        for kind, rel, label in (("fixes", "FIXES", "Issue"), ("introduced", "INTRODUCED", "Issue"), ("backport_of", "BACKPORT_OF", "PR")):
+            for batch in _chunks([r for r in rows if r["kind"] == kind], 500):
+                session.run(
+                    "UNWIND $rows AS row MATCH (p:PR {repo:'cmssw', number:row.pr}) "
+                    f"MATCH (t:{label} {{repo:'cmssw', number:row.target}}) "
+                    f"MERGE (p)-[r:{rel} {{source:row.source}}]->(t) SET r.evidence=row.evidence, r.comment_key=row.comment",
+                    rows=batch)
+    print(f"  GitHub typed links: {sum(r['kind'] == 'fixes' for r in rows)} fixes, {sum(r['kind'] == 'introduced' for r in rows)} introduced, "
+          f"{sum(r['kind'] == 'backport_of' for r in rows)} backports (before matching their items)")
+
+
 def ingest_github_issues(driver, root: Path, force: bool = False):
     """Import issue/PR metadata and comments from a raw GitHub dump or tar archive."""
     imported_prs = imported_issues = imported_comments = 0
@@ -1494,6 +1519,8 @@ def ingest_github_issues(driver, root: Path, force: bool = False):
         refresh_github_body_references(driver)
     if imported_comments or force:
         refresh_github_comment_references(driver)
+    if imported_prs or imported_issues or imported_comments or force:
+        refresh_github_fix_links(driver)
     print(
         f"  GitHub raw PRs imported: {imported_prs}; issues imported: {imported_issues}; "
         f"comment files imported: {imported_comments}"

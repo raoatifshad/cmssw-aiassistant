@@ -260,7 +260,8 @@ def _subject(question: str, sid: str) -> dict | None:
     last = s._turn_memory.get(sid) or {}
     if previous and last.get("route") == "deterministic:pr_cause":
         return previous.get("failure")
-    paste = s._session_pastes.get(sid)
+    # the investigated error when the session paste is gone
+    paste = s._session_pastes.get(sid) or (s.investigation.active(sid) or {}).get("paste")
     if paste:
         return _paste_failure(s._split_paste_and_ask(paste)[0], arch)
     listed = _listed_workflows(last)
