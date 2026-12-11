@@ -129,6 +129,7 @@ class UsedEverywhereTests(unittest.TestCase):
             self.assertIn("Clang compiler", api_server._ib_variant_glossary_answer("what is clang ib?"))
             self.assertIsNone(api_server._ib_variant_glossary_answer("errors in clang ib last week?"))
         self.assertEqual(api_server._flavour_in("any failures in the asan ib?"), "ASAN")
+        self.assertEqual(api_server._flavour_in("G4ADEPT"), "G4ADEPT")
         self.assertIsNone(api_server._flavour_in("hi, is anything broken?"))
 
     def test_patterns_follow_the_names(self):
