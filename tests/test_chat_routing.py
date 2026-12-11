@@ -5799,9 +5799,19 @@ class RejectedAnswerKeepsWorkflowTests(unittest.TestCase):
         self.assertEqual(a._conversation_workflow("and in ASAN?", "s-scope"), "1.0")
         self.assertIsNone(a._conversation_workflow("any open issue about FWCore/Framework?", "s-scope"))
         for new_topic in ("are there any new failures in the latest IB?", "is there a problem in the latest IB?",
-                          "is there anything failing in ASAN?", "what failed in the latest IB that is new?"):
+                          "is there anything failing in ASAN?", "what failed in the latest IB that is new?",
+                          "that's fine. which relvals failed in the latest IB?", "that was helpful, which builds failed today?",
+                          "the problem is that the latest IB has many failures, which ones are new?",
+                          "what I see is that ASAN fails in the latest IB, which relvals?",
+                          "which relvals failed on that day in the latest IB?"):
             self.assertIsNone(a._conversation_workflow(new_topic, "s-scope"), new_topic)
         self.assertEqual(a._conversation_workflow("is it failing there too?", "s-scope"), "1.0")
+        for same in ("is that failing in the latest IB?", "is that fixed in the latest IB?", "did that pass in the latest IB?",
+                     "does that fail in ASAN?", "is that failing in 20_1?", "any open issue for that in the latest IB?",
+                     "can you check that in the latest IB?", "why is that failing in the latest IB?",
+                     "when did that start failing in the latest IB?", "ok, is that failing in the latest IB?",
+                     "in which IBs does that fail?", "how many IBs had that today?"):
+            self.assertEqual(a._conversation_workflow(same, "s-scope"), "1.0", same)
         self.assertIsNone(a._conversation_workflow("why does 539.0 fail?", "s-scope"))
         self.assertFalse(a._names_workflow("workflow 11.0 and 1.01", "1.0"))
         self.assertTrue(a._names_workflow("see `1.0` here", "1.0"))
