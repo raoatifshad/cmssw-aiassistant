@@ -130,6 +130,9 @@ class UsedEverywhereTests(unittest.TestCase):
             self.assertIsNone(api_server._ib_variant_glossary_answer("errors in clang ib last week?"))
         self.assertEqual(api_server._flavour_in("any failures in the asan ib?"), "ASAN")
         self.assertEqual(api_server._flavour_in("G4ADEPT"), "G4ADEPT")
+        with patch.object(api_server, "_newest_flavour_tag", side_effect=lambda f, series=None, **k: f"CMSSW_{series[0]}_{series[1]}_{f}_X_2026-12-09-2300"):
+            self.assertTrue(api_server._with_variant_ib_context("20_1_ASAN unit tests").endswith("CMSSW_20_1_ASAN_X_2026-12-09-2300"))
+            self.assertTrue(api_server._with_variant_ib_context("CMSSW_20_1_ASAN unit tests").endswith("CMSSW_20_1_ASAN_X_2026-12-09-2300"))
         self.assertIsNone(api_server._flavour_in("hi, is anything broken?"))
 
     def test_patterns_follow_the_names(self):
