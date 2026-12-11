@@ -13338,7 +13338,7 @@ def _with_variant_ib_context(question: str) -> str:
     # G4ADEPT, which had a failure; a dead end): that series' newest build of the flavour with results
     named = re.search(rf"(?<![\w.-])(?:CMSSW_)?(\d{{1,2}})_(\d{{1,2}})[\s_]+({_all_variants_re()})(?![A-Za-z0-9])", question, re.IGNORECASE)
     if named:
-        flavour = _flavour_in(named.group(3))
+        flavour = flavours.canonical(named.group(3))   # the release before it makes it a flavour
         tag = _newest_flavour_tag(flavour, (int(named.group(1)), int(named.group(2)))) if flavour else None
         if tag:
             return f"{question} {tag}"

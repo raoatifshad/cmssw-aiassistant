@@ -114,6 +114,10 @@ class UsedEverywhereTests(unittest.TestCase):
         self.assertEqual(flavours.mentioned("which PRs update Geant4?"), [])                      # the software
         self.assertEqual(flavours.mentioned("failures in the TF_X IBs"), ["TF"])
         self.assertEqual(flavours.mentioned("is there a ubsan_logs folder?"), [])
+        self.assertEqual(flavours.mentioned("hi, which sub-IBs failed today?"), [])
+        self.assertEqual(flavours.mentioned("hi, is the primary ok?"), [])
+        self.assertEqual(flavours.mentioned("20_1 rock unit tests"), ["ROCK"])
+        self.assertEqual(flavours.mentioned("compare clang and the primary"), ["CLANG"])
 
     def test_old_rules_read_lower_case_flavours(self):
         with patch.object(flavours, "queues", return_value=None):
