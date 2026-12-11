@@ -24,6 +24,17 @@ class FeedbackLinkTests(unittest.TestCase):
         self.assertIn("SET feedback.route = turn.route", link)
         self.assertEqual(session.run.call_args_list[1].kwargs["sid"], "s-1")
 
+    def test_a_failed_link_keeps_the_stored_feedback(self):
+        session = MagicMock()
+        session.run.side_effect = [None, RuntimeError("db hiccup")]
+        driver = MagicMock()
+        driver.session.return_value.__enter__.return_value = session
+        req = a.FeedbackRequest(question="q", answer="x", verdict="correct", session_id="s-2")
+        with patch.object(a, "get_driver", return_value=driver), \
+                patch.object(a, "_verify_feedback", return_value=("pending", "x", "none", None, [])), \
+                patch.object(a, "_maybe_create_concept", return_value="c-1"):
+            self.assertEqual(a.record_feedback(req)["concept_id"], "c-1")
+
     def test_without_a_session_it_is_stored_as_before(self):
         result, queries, _ = self._record()
         self.assertEqual(len(queries), 1)

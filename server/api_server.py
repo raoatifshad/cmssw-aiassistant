@@ -24260,12 +24260,7 @@ def record_feedback(req: FeedbackRequest):
                 verification_method=verification_method,
             )
             if req.session_id:
-                session.run(
-                    "MATCH (feedback:UserFeedback {feedback_id:$feedback_id}) SET feedback.session_id = $sid "
-                    "WITH feedback MATCH (:ChatSession {session_id:$sid})-[:HAS_TURN]->(turn:ChatTurn {role:'assistant'}) WHERE turn.content = $answer "
-                    "WITH feedback, turn ORDER BY turn.turn_order DESC LIMIT 1 "
-                    "SET feedback.route = turn.route CREATE (feedback)-[:ON_TURN]->(turn)",
-                    feedback_id=feedback_id, sid=req.session_id, answer=req.answer)
+                _link_feedback(session, feedback_id, req.session_id, req.answer)
             concept_id = _maybe_create_concept(
                 session, feedback_id, req.question, req.verdict, req.corrected_answer, status, verification_method
             )
@@ -24280,6 +24275,19 @@ def record_feedback(req: FeedbackRequest):
         "concept_id": concept_id,
         "message": "Feedback was recorded. Imported IB and warning facts were not changed.",
     }
+
+
+def _link_feedback(session, feedback_id: str, session_id: str, answer: str) -> None:
+    """The feedback's session, and the answer it is about with its route; the feedback itself is stored either way."""
+    try:
+        session.run(
+            "MATCH (feedback:UserFeedback {feedback_id:$feedback_id}) SET feedback.session_id = $sid "
+            "WITH feedback MATCH (:ChatSession {session_id:$sid})-[:HAS_TURN]->(turn:ChatTurn {role:'assistant'}) WHERE turn.content = $answer "
+            "WITH feedback, turn ORDER BY turn.turn_order DESC LIMIT 1 "
+            "SET feedback.route = turn.route CREATE (feedback)-[:ON_TURN]->(turn)",
+            feedback_id=feedback_id, sid=session_id, answer=answer)
+    except Exception as exc:
+        print(f"WARNING: feedback {feedback_id} not linked to its answer: {exc}")
 
 
 @app.post("/api/alerts")
