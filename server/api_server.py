@@ -60,6 +60,8 @@ from graph.tools import _run_query  # noqa: E402
 from server import answer_stats, build_answers, build_form, cause_pipeline, flavours, github_ask, investigation, model_breaker, question_answers, question_form  # noqa: E402
 # the investigation skips DEFAULT_MODEL for a while after it failed several times in a row
 _investigation_breaker = model_breaker.Breaker("AI investigation")
+# DEFAULT_MODEL's first investigation step slower than this: REVIEW_MODEL does the rest of that investigation
+INVESTIGATION_FIRST_REPLY_S = float(os.environ.get("INVESTIGATION_FIRST_REPLY_S") or 15)
 from server.agent import (  # noqa: E402
     ANSWER_DEADLINE,
     seconds_left,
@@ -9969,10 +9971,14 @@ def _run_llm_investigation(
             system_prompt=f"{SYSTEM_PROMPT}\n\n{_current_date_note()}",
             on_tool_call=_collect,
         )
+        session.backup_model = REVIEW_MODEL if REVIEW_MODEL != model else None
+        session.first_reply_s = INVESTIGATION_FIRST_REPLY_S
+        session.on_first_reply = lambda used, ok: _investigation_breaker.record(DEFAULT_MODEL, used, ok)
         answer = session.ask(question)
-        _investigation_breaker.record(DEFAULT_MODEL, model, not answer.startswith("API error"))
-        if model != DEFAULT_MODEL:
-            print(f"AI investigation by {model} ({DEFAULT_MODEL} paused)")
+        used = session.model if isinstance(getattr(session, "model", None), str) else model
+        _investigation_breaker.record(DEFAULT_MODEL, used, not answer.startswith("API error"))
+        if used != DEFAULT_MODEL:
+            print(f"AI investigation by {used} ({DEFAULT_MODEL} {'paused' if model != DEFAULT_MODEL else 'too slow'})")
 
         if answer.startswith("API error"):
             print(f"WARNING: LLM investigation API error: {answer}")

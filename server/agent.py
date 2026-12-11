@@ -536,9 +536,14 @@ class KGChatSession:
     def __init__(self, openai_client, model: str, tools_registry: dict,
                  system_prompt: str,
                  history: list[dict] | None = None,
-                 on_tool_call: Callable | None = None):
+                 on_tool_call: Callable | None = None,
+                 backup_model: str | None = None,
+                 first_reply_s: float | None = None,
+                 on_first_reply: Callable | None = None):
         self.client = openai_client
         self.model = model
+        # a first reply slower than first_reply_s: the rest is done by backup_model; on_first_reply(model, ok) is told either way
+        self.backup_model, self.first_reply_s, self.on_first_reply = backup_model, first_reply_s, on_first_reply
         self.tools_registry = tools_registry
         self.openai_tools = [
             _function_to_openai_schema(name, fn)
@@ -589,7 +594,8 @@ class KGChatSession:
     def ask(self, question: str) -> str:
         self.messages.append({"role": "user", "content": question})
 
-        for _ in range(8):
+        for turn in range(8):
+            first = turn == 0 and self.backup_model and self.backup_model != self.model and self.first_reply_s
             left = seconds_left()
             if left is not None and left < 5:
                 return TIME_LIMIT_ERROR
@@ -616,6 +622,8 @@ class KGChatSession:
                     request["seed"] = LLM_SEED
                 if self.model.startswith("glm-"):
                     request["timeout"] = 45  # high reasoning over large results; the client's default is for quick calls
+                if first:
+                    request["timeout"] = min(request.get("timeout") or self.first_reply_s, self.first_reply_s)
                 if left is not None:   # no call may run past the deadline
                     default = getattr(self.client, "timeout", None)
                     usual = request.get("timeout") or (default if isinstance(default, (int, float)) else left)
@@ -628,9 +636,21 @@ class KGChatSession:
                         return TIME_LIMIT_ERROR
                     if left is not None:
                         request["timeout"] = min(request["timeout"], left)
-                    # a gateway hiccup (found 2026-11-05: an HTML 502 now and then, or one slow call) shouldn't lose a whole investigation
-                    print(f"WARNING: LLM call failed, trying once more: {str(exc)[:120]}")
+                    if first:
+                        print(f"WARNING: {self.model} gave no first reply within {self.first_reply_s:g} s ({str(exc)[:80]}), {self.backup_model} goes on")
+                        if self.on_first_reply:
+                            self.on_first_reply(self.model, False)
+                        self.model = request["model"] = self.backup_model
+                        request["reasoning_effort"] = os.environ.get("CERN_AGENT_REASONING", "low")
+                        request["timeout"] = left if left is not None else 60
+                        first = False
+                    else:
+                        # a gateway hiccup (found 2026-11-05: an HTML 502 now and then, or one slow call) shouldn't lose a whole investigation
+                        print(f"WARNING: LLM call failed, trying once more: {str(exc)[:120]}")
                     response = self.client.chat.completions.create(**request)
+                else:
+                    if first and self.on_first_reply:
+                        self.on_first_reply(self.model, True)
             except Exception as e:
                 self.messages.append({
                     "role": "assistant",

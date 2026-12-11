@@ -1,5 +1,6 @@
 """A model that keeps failing is skipped for a while, then tried once more."""
 import unittest
+import unittest.mock
 from unittest.mock import patch
 
 from server import model_breaker
@@ -47,3 +48,36 @@ class QuickCallsCountTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class FirstReplyTests(unittest.TestCase):
+    """A first investigation reply that is too slow: the backup model goes on in the same answer, and the slow model is counted."""
+
+    def _session(self, create, told):
+        from server.agent import KGChatSession
+        client = unittest.mock.MagicMock()
+        client.chat.completions.create.side_effect = create
+        return KGChatSession(client, "glm-x", {}, "system", backup_model="oss", first_reply_s=10,
+                             on_first_reply=lambda model, ok: told.append((model, ok))), client
+
+    def test_slow_first_reply_switches_to_the_backup(self):
+        from types import SimpleNamespace
+        told, calls = [], []
+
+        def create(**request):
+            calls.append((request["model"], request.get("timeout")))
+            if request["model"] == "glm-x":
+                raise TimeoutError("Request timed out.")
+            return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(tool_calls=None, content="the answer"))])
+        session, _ = self._session(create, told)
+        self.assertEqual(session.ask("why?"), "the answer")
+        self.assertEqual(calls[0], ("glm-x", 10))
+        self.assertEqual(calls[1][0], "oss")
+        self.assertEqual((told, session.model), ([("glm-x", False)], "oss"))
+
+    def test_quick_first_reply_stays(self):
+        from types import SimpleNamespace
+        told = []
+        session, _ = self._session(lambda **r: SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(tool_calls=None, content="ok"))]), told)
+        self.assertEqual(session.ask("why?"), "ok")
+        self.assertEqual((told, session.model), ([("glm-x", True)], "glm-x"))
