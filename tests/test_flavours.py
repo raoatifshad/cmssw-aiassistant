@@ -16,22 +16,22 @@ class FlavourNamesTests(unittest.TestCase):
 
     def test_a_new_flavour_in_the_data_is_added_after_the_known_ones(self):
         with patch.object(flavours, "_read", return_value={"ASAN", "ROOT644"}):
-            self.assertEqual(flavours.names(), flavours.KNOWN + ("ROOT644",))
+            self.assertEqual(flavours.names(), flavours._START + ("ROOT644",))
 
-    def test_known_flavours_stay_when_they_stop(self):
+    def test_flavours_with_a_meaning_stay_when_they_stop(self):
         with patch.object(flavours, "_read", return_value={"ASAN"}):
-            self.assertEqual(flavours.names(), flavours.KNOWN)
+            self.assertEqual(flavours.names(), flavours._START)
 
-    def test_database_down_gives_the_known_list_and_is_tried_again_only_later(self):
+    def test_database_down_gives_the_names_with_a_meaning_and_is_tried_again_only_later(self):
         with patch.object(flavours, "_read", side_effect=RuntimeError("down")) as read:
-            self.assertEqual(flavours.names(), flavours.KNOWN)
-            self.assertEqual(flavours.names(), flavours.KNOWN)
+            self.assertEqual(flavours.names(), flavours._START)
+            self.assertEqual(flavours.names(), flavours._START)
         self.assertEqual(read.call_count, 1)
 
     def test_a_slow_database_does_not_hold_the_answer(self):
         with patch.object(flavours, "READ_LIMIT_S", 0.2), patch.object(flavours, "_read", side_effect=lambda: time.sleep(1) or {"ROOT644"}):
             started = time.monotonic()
-            self.assertEqual(flavours.names(), flavours.KNOWN)
+            self.assertEqual(flavours.names(), flavours._START)
             self.assertLess(time.monotonic() - started, 0.9)
 
     def test_read_again_after_ten_minutes(self):
@@ -77,7 +77,7 @@ class FlavourNamesTests(unittest.TestCase):
 class UsedEverywhereTests(unittest.TestCase):
     def setUp(self):
         flavours._reset()
-        self.read = patch.object(flavours, "_read", return_value={"ROOT644", "TEST"})
+        self.read = patch.object(flavours, "_read", return_value={"ROOT644", "TEST", "HI"})
         self.read.start()
 
     def tearDown(self):

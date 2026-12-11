@@ -1,8 +1,10 @@
 """Shifter phrasings and CMSSW concepts from the 2026-11-04 test pass (hour 1): first-run dead ends or wrong answers."""
+import contextlib
 import unittest
 from unittest.mock import MagicMock, patch
 
 from graph.tools import TOOLS, _with_int_limit
+from server import flavours
 from server.api_server import (
     _about_the_bot_answer,
     _latest_ib_contexts,
@@ -40,6 +42,15 @@ from server.api_server import (
 
 LATEST = [{"tag": "CMSSW_20_1_X_2026-11-03-2300"}]
 
+
+
+@contextlib.contextmanager
+def _flavours_in_data(found):
+    """Flavour names as if read from the database."""
+    flavours._reset()
+    with patch.object(flavours, "_read", return_value=set(found)):
+        yield
+    flavours._reset()
 
 class RewriteTests(unittest.TestCase):
     def test_state_questions_become_the_failure_overview(self):
@@ -296,12 +307,14 @@ class HourSixTests(unittest.TestCase):
     @patch("server.api_server._ib_build_records", return_value=[])
     @patch("server.api_server._newest_flavour_tag", return_value="CMSSW_20_1_DBG_X_2026-11-02-2300")
     def test_a_flavour_question_uses_that_flavour(self, *_):
-        self.assertEqual(_shift_question_rewrite("is DBG failing?"), "what is failing in CMSSW_20_1_DBG_X_2026-11-02-2300")
-        self.assertEqual(_shift_question_rewrite("what's failing in CMSSW_5_3_HI?"), "what is failing in CMSSW_20_1_DBG_X_2026-11-02-2300")
+        with _flavours_in_data({"HI"}):
+            self.assertEqual(_shift_question_rewrite("is DBG failing?"), "what is failing in CMSSW_20_1_DBG_X_2026-11-02-2300")
+            self.assertEqual(_shift_question_rewrite("what's failing in CMSSW_5_3_HI?"), "what is failing in CMSSW_20_1_DBG_X_2026-11-02-2300")
 
     def test_short_flavour_names_need_capitals(self):
-        self.assertIsNone(_flavour_in("hi, is anything broken?"))
-        self.assertEqual(_flavour_in("is HI built?"), "HI")
+        with _flavours_in_data({"HI"}):
+            self.assertIsNone(_flavour_in("hi, is anything broken?"))
+            self.assertEqual(_flavour_in("is HI built?"), "HI")
 
     def test_digest_new_items_are_read_from_the_digest(self):
         _turn_memory["s-6"] = {"question": "q", "route": "x", "answer": "## Shift summary: A -> B\n\n#### Newly failing RelVal workflows\n| Workflow | Name |\n| --- | --- |\n| `539.0` | DY |\n\n#### Resolved RelVal workflows\nNone."}

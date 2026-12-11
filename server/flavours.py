@@ -8,9 +8,6 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeout
 
-# known when the code was written, in the order earlier lists preferred; also used when the database can't be read
-KNOWN = ("ASAN", "UBSAN", "CLANG", "CPP23", "CUDART", "DBG", "DEVEL", "EVTGEN3", "G4ADEPT", "G4VECGEOM", "GEANT4", "MULTIARCHSV4",
-         "MULTIARCHS", "NONLTO", "PY314", "ROOT642", "ROOT640", "ROOT6", "TF", "ROCK", "HI", "HLT", "HeavyIon", "O2OTest", "ROCM10")
 # also ordinary or CMS words: only a flavour when written exactly like this
 WRITTEN_AS_IS = frozenset({"HI", "HLT", "TF", "ROCK", "GEANT4"})
 
@@ -39,13 +36,16 @@ MEANINGS = {
     "ROCK": "AMD ROCm (TheRock) variant",
 }
 
+# the names used before the database is read, and while it can't be
+_START = tuple(MEANINGS)
+
 REFRESH_S = 600
 READ_LIMIT_S = 2.0
 _TAG_RE = re.compile(r"^CMSSW_\d+_\d+_([A-Za-z][A-Za-z0-9]{1,19})_X_\d{4}-\d\d-\d\d-\d{4}$")
 _NAME_RE = re.compile(r"[A-Za-z][A-Za-z0-9]{1,19}")
 
 _lock = threading.Lock()
-_cache: dict = {"names": KNOWN, "at": None}
+_cache: dict = {"names": _START, "at": None}
 _pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="flavours")
 
 
@@ -85,7 +85,7 @@ def queues(names: list[str]) -> list[dict] | None:
 
 
 def names() -> tuple[str, ...]:
-    """KNOWN plus every flavour found in the imported build tags, read again every 10 minutes."""
+    """The flavours with a meaning, plus every flavour in the imported build tags and config.map, read again every 10 minutes."""
     with _lock:
         if _cache["at"] is not None and time.monotonic() - _cache["at"] < REFRESH_S:
             return _cache["names"]
@@ -94,14 +94,14 @@ def names() -> tuple[str, ...]:
         found = _pool.submit(_read).result(timeout=READ_LIMIT_S)
     except (FutureTimeout, Exception):
         return _cache["names"]
-    new = sorted(found - set(KNOWN), key=str.lower)
+    new = sorted(found - set(_START), key=str.lower)
     with _lock:
-        _cache["names"] = KNOWN + tuple(new)
+        _cache["names"] = _START + tuple(new)
         return _cache["names"]
 
 
 def _new_and_word_like(name: str) -> bool:
-    return name not in KNOWN and not re.search(r"\d", name) and len(name) < 5
+    return name not in MEANINGS and name not in WRITTEN_AS_IS and not re.search(r"\d", name) and len(name) < 5
 
 
 def is_word_like(name: str) -> bool:
@@ -116,4 +116,4 @@ def any_case(leave_out: frozenset = frozenset()) -> tuple[str, ...]:
 
 def _reset() -> None:
     with _lock:
-        _cache.update(names=KNOWN, at=None)
+        _cache.update(names=_START, at=None)
