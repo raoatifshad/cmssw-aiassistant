@@ -55,9 +55,11 @@ from server.question_catalog import KNOWN_QUESTIONS  # noqa: E402
 from server import test_log_ingest  # noqa: E402
 from graph.analytics import _github_data_reach, default_ib, neighbour_build, newest_complete_primary, partial_builds, pr_files, pr_origin, relval_counts  # noqa: E402
 from graph.github_reader import read_github_item, read_pr_changes  # noqa: E402
-from server import answer_stats, cause_pipeline, investigation  # noqa: E402
+from graph.tools import _run_query  # noqa: E402
+from server import answer_stats, build_answers, build_form, cause_pipeline, github_ask, investigation, question_answers, question_form  # noqa: E402
 from server.agent import (  # noqa: E402
     ANSWER_DEADLINE,
+    seconds_left,
     parse_json_reply,
     judge_answer_fit,
     route_to_known_question,
@@ -1206,6 +1208,14 @@ def _with_full_year_dates(question: str) -> str:
     question = re.sub(r"(?<![\d-])((?:0[1-9]|1[0-2])-[0-3]\d)\s+(?:at\s+)?(\d{2}):?00\b", rf"{year}-\1-\g<2>00", question)
     # "the IB of 2026-11-02 at 23:00" (found 2026-11-04: dead end)
     return re.sub(r"\b(20\d\d-[01]\d-[0-3]\d)\s+(?:at\s+)?([0-2]\d):?00\b", r"\1-\g<2>00", question)
+
+
+# "the latest PR in the database": where the data is kept, not a topic to search for
+_DATA_PLACE_RE = re.compile(
+    r"(\b(?:latest|newest|last|most\s+recent(?:ly)?|recent)\s+(?:(?:merged|open|closed|cmssw|relval)\s+){0,2}"
+    r"(?:prs?|pull\s+requests?|issues?|ibs?|builds?|exceptions?))"
+    r"(?:\s+(?:that\s+)?(?:(?:is|are)\s+)?(?:available|stored|present|imported|recorded|(?:you|we)\s+have))?"
+    r"\s+(?:in|from|of)\s+(?:the|your|our|this)\s+(?:knowledge\s+)?(?:database|db|data|graph)(?=\s*[?.!]*\s*$)", re.IGNORECASE)
 
 
 def _normalize_deterministic_question(question: str) -> str:
@@ -9537,6 +9547,13 @@ merged merge today yesterday week weeks day days went into recently
 """.split())
 
 
+# left over from a question that names no topic
+_NO_TOPIC_WORDS = frozenset("""
+database db data graph system records stored available imported newest oldest first last most many number count total
+list known made got caused linked you your my our we them they more other others ones thing things
+""".split())
+
+
 def _topic_words_in_title_answer(topic_words: list[str], phrase: str) -> str | None:
     """Issues/PRs whose title has all, or all but one, of the topic words in any order: "pytorch
     rocm libraries" -> Issue #51822 "... fails to load pytorch rocm and cuda libs ...", "LST+mkFit
@@ -9577,6 +9594,8 @@ def _topic_phrase_answer(question: str) -> str | None:
     words = re.findall(r"[A-Za-z0-9_+.-]+", question.lower())
     topic_words = [w for w in words if w not in _TOPIC_STOP_WORDS]
     if not 1 <= len(topic_words) <= 4:
+        return None
+    if _NO_TOPIC_WORDS.issuperset(topic_words) and not re.search(r"\b(?:about|mention\w*|regarding|contain\w*|related)\b", question, re.IGNORECASE):
         return None
     phrase = " ".join(topic_words)
     if len(phrase) < 6:
@@ -14047,6 +14066,39 @@ def _workflow_where_failing_answer(question: str, session_id: str) -> str | None
             return None
         workflow_id = match.group(1)
     return _workflow_across_builds_answer(workflow_id, question, session_id)
+
+
+_KIND_ASKED = ((re.compile(r"\btim(?:ed|ing|es)?[\s-]*outs?\b|\btimeouts?\b", re.IGNORECASE), [31744], "timed out (exit code 31744)"),
+               (re.compile(r"\bseg(?:mentation)?[\s-]*(?:fault|violation)\w*|\bsigsegv\b", re.IGNORECASE), [62720, 35584], "crashed with a segmentation fault"),
+               (re.compile(r"\bsigabrt\b|\babort\w*", re.IGNORECASE), [64000, 34304], "aborted"))
+_FOR_LONG_RE = re.compile(r"\bfor\s+(?:so\s+)?long\b|\bhow\s+long\b|\bsince\s+when\b|\bsince\s+how\s+long\b", re.IGNORECASE)
+
+
+def _with_workflow_leads(answer: str, question: str) -> str:
+    """One first sentence for what was asked: when it last failed in the way named ("why is 539.0 timing out?"), or since when it fails."""
+    workflow = re.search(r"(?<![\w.])(\d{1,8}\.\d{1,7})(?![\w]|\.\d)", question)
+    if not workflow:
+        return answer
+    lead = ""
+    for pattern, codes, said in _KIND_ASKED:
+        if not pattern.search(question):
+            continue
+        rows = _run_query("MATCH (r:RelVal {workflow_id:$w}) WHERE r.exitcode IN $codes AND NOT coalesce(r.known_error, false) "
+                          "RETURN r.ib_tag AS tag, r.arch AS arch", {"w": workflow.group(1), "codes": codes})
+        if not rows:
+            lead = f"**`{workflow.group(1)}` has not {said} in any imported build.**"
+        else:
+            stamps = sorted(r["tag"][-15:] for r in rows)
+            newest = max(rows, key=lambda r: (r["tag"][-15:], r["tag"]))
+            lead = (f"**`{workflow.group(1)}` {said} in {len(rows)} imported result(s), from builds of {stamps[0]} to {stamps[-1]}; "
+                    f"the newest is `{newest['tag']}` on `{newest['arch']}`.** Its current state is below.")
+        break
+    if not lead and _FOR_LONG_RE.search(question):
+        since = re.findall(r"^\|[^\n]*\|\s*failing\s*\|\s*`(CMSSW_\w+_\d{4}-\d\d-\d\d-\d{4})`\s*\|", answer, re.MULTILINE)
+        if since:
+            oldest = min(since, key=lambda tag: tag[-15:])
+            lead = f"**The longest current failure started in `{oldest}`** (each place with its start is in the table below)."
+    return f"{lead}\n\n{answer}" if lead else answer
 
 
 def _workflow_across_builds_answer(workflow_id: str, question: str, session_id: str) -> str:
@@ -18693,7 +18745,7 @@ def _latest_exception_answer(question: str) -> str | None:
 
 def _latest_pr_answer(question: str) -> str | None:
     """ "what is the latest PR" (found 2026-11-04: an LLM table, with the newest PR missing)."""
-    if not re.fullmatch(r"\s*(?:what(?:'s|\s+is)\s+)?the\s+(?:latest|newest|most\s+recent|last)\s+(?:pr|pull\s+request)(?:\s+number)?(?:\s+you\s+have)?\s*[?.!]*\s*", question, re.IGNORECASE):
+    if not re.fullmatch(r"\s*(?:(?:what|which)(?:'s|\s+is|\s+was)\s+|(?:show|tell|give)\s+me\s+)?the\s+(?:latest|newest|most\s+recent|last)\s+(?:cmssw\s+)?(?:pr|pull\s+request)(?:\s+number)?(?:\s+you\s+have)?\s*[?.!]*\s*", question, re.IGNORECASE):
         return None
     driver = get_driver()
     try:
@@ -19923,9 +19975,10 @@ def _workflow_identity_answer(question: str) -> str | None:
     name_of = re.search(r"\bname\s+of\s+(?:workflow\s+)?(\d{1,8}\.\d{1,7})\b", question, re.IGNORECASE)
     command = re.search(r"\b(?:what|which)\s+(?:is\s+the\s+)?command\s+(?:runs?|for|of)\s+(?:workflow\s+)?(\d{1,8}\.\d{1,7})\b|"
                         r"\bwhat\s+does\s+workflow\s+(\d{1,8}\.\d{1,7})\s+run\b", question, re.IGNORECASE)
-    if not name_of and not command:
+    purpose = re.search(r"\bwhat\s+(?:does|is)\s+(?:the\s+)?(?:relval\s+|workflow\s+|wf\s+)?(\d{1,8}\.\d{1,7})\s+(?:do|test|run\s+for|about|for)?\s*[?.!]*\s*$", question, re.IGNORECASE)
+    if not name_of and not command and not purpose:
         return None
-    wf = name_of.group(1) if name_of else next(g for g in command.groups() if g)
+    wf = name_of.group(1) if name_of else purpose.group(1) if purpose else next(g for g in command.groups() if g)
     prefix, _ = _series_prefix(question)
     driver = get_driver()
     try:
@@ -19942,6 +19995,9 @@ def _workflow_identity_answer(question: str) -> str | None:
     elsewhere = sorted({_workflow_base_name(r["name"]) for r in rows} - {_workflow_base_name(newest["name"])})
     if elsewhere:
         answer += f" The same number means something else in older releases: {', '.join(f'`{n}`' for n in elsewhere[:3])}."
+    if purpose:
+        answer += (" Only its name and results are imported, no description. `runTheMatrix.py -ne -l " + wf + "` in a CMSSW area prints its steps; "
+                   f"ask \"is {wf} failing?\" for its results.")
     if command:
         answer += f" The step commands aren't imported, only a hash of each. In a CMSSW area, `runTheMatrix.py -ne -l {wf}` prints them without running and `runTheMatrix.py -l {wf}` runs it."
     return answer
@@ -22274,6 +22330,8 @@ def _shift_direct_answer(question: str, sid: str) -> tuple[str, str] | None:
 
 # CHAT_ANSWER_TIME_LIMIT_S must stay below the web front's proxy timeout
 AI_TIME_LIMIT_S = float(os.environ.get("CHAT_AI_TIME_LIMIT_S") or 90)
+# for a better answer than the one the rules already have
+AI_SECOND_TRY_LIMIT_S = float(os.environ.get("CHAT_AI_SECOND_TRY_LIMIT_S") or 30)
 ANSWER_TIME_LIMIT_S = float(os.environ.get("CHAT_ANSWER_TIME_LIMIT_S") or 150)
 # the rules' answer, while the AI may still check or replace it
 _ANSWER_SO_FAR: contextvars.ContextVar[list | None] = contextvars.ContextVar("answer_so_far", default=None)
@@ -22305,6 +22363,133 @@ def chat(req: ChatRequest):
         actions=_CAPABILITY_ACTIONS)
 
 
+# Plain build questions, and PR and issue questions, read into a form first: off, silent (only logged next to the current answer) or on
+QUESTION_FORM = os.environ.get("QUESTION_FORM", "off").strip().lower()
+_FORM_PAUSE_S, _FORM_MAX_FAILURES = 300, 3
+_form_failures = {"count": 0, "until": 0.0}
+
+
+def _read_form(question: str, before: dict | None = None) -> question_form.Reading:
+    """The form; after several failures in a row it isn't asked for a while, so nobody waits for it."""
+    if _llm_client is None or time.monotonic() < _form_failures["until"]:
+        return question_form.Reading("no_reply", reason="paused")
+    reading = question_form.read_continued(_llm_client, REVIEW_MODEL, question, before) if before else question_form.read(_llm_client, REVIEW_MODEL, question)
+    _form_failures["count"] = _form_failures["count"] + 1 if reading.kind == "no_reply" and reading.reason != "no readable reply" else 0
+    if _form_failures["count"] >= _FORM_MAX_FAILURES:
+        _form_failures.update(count=0, until=time.monotonic() + _FORM_PAUSE_S)
+    return reading
+
+
+def _form_text(reading: question_form.Reading, question: str) -> str | None:
+    return question_answers.answer(reading.form, question, pr_card=_pr_number_answer, issue_card=_issue_summary, fix_lines=_fix_link_lines, data_note=_github_export_note)
+
+
+def _build_form_text(question: str, sid: str) -> tuple[str, dict] | None:
+    """(answer, form with its tag) to a plain question about the failures of one build."""
+    before = build_form.last.pop(sid, None)
+    reading = build_form.read(question)
+    if reading.kind != "form" or not build_form.names_build(question):
+        if before:
+            reading = build_form.read_continued(question, before)
+        elif sid in _latest_ib_contexts or sid in _turn_memory:
+            return None   # the conversation says which build is meant
+    if reading.kind != "form":
+        return None
+    found = build_answers.answer(reading.form)
+    return (_with_partial_build_note(found[0], question), {**reading.form, "tag": found[1]}) if found else None
+
+
+def _build_form_response(req: ChatRequest) -> "ChatResponse | None":
+    sid = req.session_id or str(uuid.uuid4())
+    try:
+        if any(sid in store for store in _waiting_for_reply()):
+            return None
+        found = _build_form_text(req.question, sid)
+    except Exception as exc:
+        print(f"WARNING: build form failed: {exc}")
+        return None
+    if not found:
+        return None
+    text, form = found
+    _latest_ib_contexts[sid] = form["tag"]
+    build_form.last[sid] = form
+    question_form.last.pop(sid, None)   # "them" is now about this build
+    response = _chat_response(sid, req.question, text, f"deterministic:build_form_{form['subject']}")
+    _ai_supervisor_history[sid] = (_ai_supervisor_history.get(sid, []) + [{"question": req.question, "answer": text, "route": response.route}])[-4:]
+    return response
+
+
+def _waiting_for_reply() -> tuple[dict, ...]:
+    return (_request_planner.pending, _pending_ib_comparisons, _pending_relval_scopes, _pending_unittest_scopes, _pending_workflow_choices, _pending_frequent_failure_scopes)
+
+
+def _form_response(req: ChatRequest) -> tuple["ChatResponse | None", ChatRequest]:
+    """The answer from the form; or None and the question for the current chatbot, with "it" written out when the form knows the item."""
+    sid = req.session_id or str(uuid.uuid4())
+    question, item = req.question, None
+    try:
+        before = question_form.last.pop(sid, None)
+        reading = question_form.complete(sid, question)
+        if reading is None:
+            if any(sid in store for store in _waiting_for_reply()):
+                return None, req   # a reply to a question the chatbot asked
+            reading = _read_form(question, before)
+            if reading.kind == "question":
+                question = reading.question
+                item = re.search(r"\b(PR|Issue) (\d+)", question).groups()
+                question_form.last[sid] = {"form": {**question_form.DEFAULTS, "operation": "show", "number": int(item[1])}, "items": [item]}
+                reading = _read_form(question)
+        if reading.kind == "form" and reading.form["operation"] == "list" and re.fullmatch(r"\d+\.\d+", reading.form["topic"] or ""):
+            return None, req.model_copy(update={"question": question})   # a workflow: its own error is compared with the reports there
+        if reading.kind == "ask":
+            text = question_form.ask_back(sid, reading)
+        else:
+            text = _form_text(reading, question) if reading.kind == "form" else None
+    except Exception as exc:
+        print(f"WARNING: question form failed: {exc}")
+        return None, req
+    if not text:
+        return None, req.model_copy(update={"question": question})
+    response = _chat_response(sid, req.question, text, f"deterministic:form_{reading.form['operation']}" if reading.kind == "form" else "clarification:form")
+    _ai_supervisor_history[sid] = (_ai_supervisor_history.get(sid, []) + [{"question": req.question, "answer": text, "route": response.route}])[-4:]
+    if reading.kind == "form" and not item:
+        topic = reading.form["topic"]
+        if topic:   # "is there anything related to this?"
+            github_ask._subjects[sid] = {"names": [topic], "test": None, "history": None, "label": topic}
+        else:
+            github_ask._subjects.pop(sid, None)
+        items = list(dict.fromkeys(re.findall(r"(?:\*\*|## )(PR|Issue) #(\d+)", text)))
+        question_form.last[sid] = {"form": reading.form, "items": items[:20]}
+    return response, req
+
+
+def _log_silent_form(req: ChatRequest, response: "ChatResponse") -> None:
+    """What the form would have answered, stored with the chat so that clearing the chat removes it."""
+    try:
+        started = time.monotonic()
+        built = build_form.read(req.question)
+        if built.kind == "form" and build_form.names_build(req.question):
+            reading, text = built, (build_answers.answer(built.form) or ("",))[0]
+        else:
+            reading = _read_form(req.question)
+            if reading.kind == "other":
+                return
+            text = _form_text(reading, req.question) if reading.kind == "form" else reading.ask
+        driver = get_driver()
+        try:
+            with driver.session() as session:
+                session.run("CREATE (:QuestionFormLog {session_id:$sid, question:$question, kind:$kind, reason:$reason, form:$form, answer:$answer, current_route:$route, "
+                            "current_answer:$current, seconds:$seconds, created_at:datetime()})",
+                            sid=response.session_id, question=req.question, kind=reading.kind, reason=reading.reason, form=json.dumps(reading.form), answer=(text or "")[:2000],
+                            route=response.route, current=response.answer[:2000], seconds=round(time.monotonic() - started, 2))
+        finally:
+            driver.close()
+        if response.session_id in _cleared_sessions and _cleared_sessions[response.session_id] > started:
+            _erase_chat(response.session_id)
+    except Exception as exc:
+        print(f"WARNING: silent form not logged: {exc}")
+
+
 def _chat_within_limit(req: ChatRequest) -> "ChatResponse":
     """Never a bare HTTP 500 in the chat window: an unexpected error in one handler is logged
     and answered with a short message (found 2026-10-16: a closed DB session in one search
@@ -22321,7 +22506,13 @@ def _chat_within_limit(req: ChatRequest) -> "ChatResponse":
             if step.get("chosen"):
                 _session_pastes[req.session_id] = step["chosen"]
                 req = req.model_copy(update={"question": step["question"]})
-        response = _ai_supervised_chat(req) if AI_SUPERVISOR_ENABLED and _llm_client is not None else _chat(req)
+        response = _build_form_response(req) if QUESTION_FORM == "on" else None
+        if response is None and QUESTION_FORM == "on":
+            response, req = _form_response(req)
+        if response is None:
+            response = _ai_supervised_chat(req) if AI_SUPERVISOR_ENABLED and _llm_client is not None else _chat(req)
+            if QUESTION_FORM == "silent":
+                threading.Thread(target=_log_silent_form, args=(req, response), daemon=True).start()
         if req.session_id:
             _keep_investigation_facts(req.session_id, response)
         if getattr(response, "session_id", None):
@@ -22377,7 +22568,7 @@ def sample_questions():
 
 # already read by the LLM, or answers that aren't lookups: nothing for the supervisor to check
 _AI_SUPERVISOR_SKIP_ROUTES = ("conversational", "clarification", "error", "llm:", "deterministic:investigation_", "deterministic:test_log_problem",
-                              "deterministic:relval_exception_message", "deterministic:error_line_github")
+                              "deterministic:relval_exception_message", "deterministic:error_line_github", "deterministic:latest_pr")
 _AI_SUPERVISOR_MAX_QUESTION = 600  # a paste, not a question
 _ai_supervisor_history: dict[str, list[dict]] = {}
 
@@ -22453,6 +22644,14 @@ def _ai_supervised_chat(req: ChatRequest):
 # gpt-oss-20b answered in 1-3 s, so each check cost the full limit. On 11-05 GLM judged in 1.3 s: at that speed it still always decides.
 _QUICK_CHECK_GRACE_S = 5.0
 _QUICK_CHECK_POOL = ThreadPoolExecutor(max_workers=16, thread_name_prefix="quick-check")
+# after this many late replies in a row DEFAULT_MODEL gets no grace, until one of its replies is quick again
+_MAX_LATE = 3
+_late = {"count": 0}
+
+
+def _note_speed(started: float, future) -> None:
+    if not future.cancelled() and future.result() is not None and _time.monotonic() - started <= _QUICK_CHECK_GRACE_S:
+        _late["count"] = 0
 
 
 def _preferred_in_time(what: str, call):
@@ -22469,10 +22668,12 @@ def _preferred_in_time(what: str, call):
     started = _time.monotonic()
     first = _QUICK_CHECK_POOL.submit(answer_stats.in_context(safe), DEFAULT_MODEL)
     second = _QUICK_CHECK_POOL.submit(answer_stats.in_context(safe), REVIEW_MODEL)
+    first.add_done_callback(lambda future: _note_speed(started, future))
     _wait_futures([first, second], return_when=FIRST_COMPLETED)
     if not first.done():
         # REVIEW_MODEL is done: a usable reading gets DEFAULT_MODEL only the grace, an unusable one leaves DEFAULT_MODEL its own limit
-        _wait_futures([first], timeout=_QUICK_CHECK_GRACE_S if second.result() is not None else None)
+        _wait_futures([first], timeout=(_QUICK_CHECK_GRACE_S if _late["count"] < _MAX_LATE else 0) if second.result() is not None else None)
+        _late["count"] += not first.done()
     if first.done() and first.result() is not None:
         chosen, result = DEFAULT_MODEL, first.result()
     else:
@@ -22722,6 +22923,8 @@ def _ai_supervise(req: ChatRequest, first: "ChatResponse", sid: str, history: li
                 print(f"AI supervisor: kept {first.route} for {question[:80]!r}: the only complaint is its length ({verdict['problem']})")
                 return first, ""
             print(f"AI supervisor: {first.route} doesn't fit {question[:80]!r}: {verdict['problem']}")
+            if seconds_left() is not None:
+                ANSWER_DEADLINE.set(min(ANSWER_DEADLINE.get(), time.monotonic() + AI_SECOND_TRY_LIMIT_S))
     routed = _ai_routed(question, history)
     standalone, known = routed["standalone"], routed["known"]
     if known and _known_question_invents(known, question, history):
@@ -22816,7 +23019,7 @@ def _bare_stamp_in_session_series(question: str, session_id: str) -> str:
 
 def _chat(req: ChatRequest):
     sid = req.session_id or str(uuid.uuid4())
-    original_question = _with_full_arch_name(req.question)
+    original_question = _with_full_arch_name(_DATA_PLACE_RE.sub(r"\1", req.question))
     original_question = _bare_stamp_in_session_series(original_question, sid)
     # "the IB before <tag>" is the previous build, a fact to look up (found 2026-11-11, item R2: answered for the named build itself)
     question = _resolve_relative_builds(_normalize_deterministic_question(original_question))
@@ -23178,11 +23381,11 @@ def _chat(req: ChatRequest):
 
     workflow_where_answer = _workflow_where_failing_answer(question, sid)
     if workflow_where_answer:
-        return _chat_response(sid, original_question, workflow_where_answer, "deterministic:workflow_where")
+        return _chat_response(sid, original_question, _with_workflow_leads(workflow_where_answer, question), "deterministic:workflow_where")
 
     workflow_why_answer = _workflow_why_failing_answer(question, sid)
     if workflow_why_answer:
-        return _chat_response(sid, original_question, workflow_why_answer, "deterministic:workflow_why")
+        return _chat_response(sid, original_question, _with_workflow_leads(workflow_why_answer, question), "deterministic:workflow_why")
 
     try:
         clang_text_answer = _clang_warning_text_answer(original_question)
@@ -24081,13 +24284,13 @@ def test_log_problems(
 
 def _session_stores() -> list[dict]:
     """Everything the server keeps in memory per chat."""
-    from server import github_ask, pr_cause
+    from server import pr_cause
     return [_sessions, _pr_contexts, _pending_ib_comparisons, _failed_relval_contexts, _pending_relval_scopes, _pending_unittest_scopes,
             _pending_workflow_choices, _last_workflow_contexts, _last_capability_contexts, _pending_frequent_failure_scopes, _latest_ib_contexts,
             _latest_ib_arch_contexts, _relval_exception_contexts, _pasted_exception_search_contexts, _last_issue_contexts, _turn_memory,
             _default_tag_notes, _session_pastes, _workflow_newest_failing_tag, _last_failed_builds, _session_questions, _last_exception_answers,
             _last_package_contexts, _last_series_compares, _ai_supervisor_history, _request_planner.pending,
-            github_ask._subjects, pr_cause._state, pr_cause.answered_paste]
+            question_form.pending, question_form.last, build_form.last, github_ask._subjects, pr_cause._state, pr_cause.answered_paste]
 
 
 def _forget_in_memory(session_id: str) -> None:
@@ -24118,6 +24321,7 @@ def _erase_chat(session_id: str) -> None:
                         "OPTIONAL MATCH (chat)-[:HAS_TURN|HAS_PLAN_DECISION|HAS_PENDING_PLAN]->(part) DETACH DELETE chat, part", session_id=session_id)
             session.run("MATCH (pending:ChatPendingPlan {session_id:$session_id}) DETACH DELETE pending", session_id=session_id)
             session.run("MATCH (log:RouterShadowLog {session_id:$session_id}) DETACH DELETE log", session_id=session_id)
+            session.run("MATCH (log:QuestionFormLog {session_id:$session_id}) DETACH DELETE log", session_id=session_id)
     finally:
         driver.close()
 

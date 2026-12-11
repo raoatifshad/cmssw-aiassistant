@@ -20,7 +20,7 @@ _THIS_RE = re.compile(r"\b(?:this|it|that|this\s+one|the\s+same)\b", re.IGNORECA
 _OPEN_RE = re.compile(r"\bopen\b", re.IGNORECASE)
 _QUOTED_RE = re.compile(r"[\"“”`']([^\"“”`']{4,120})[\"“”`']")
 _TEST_HEAD_RE = re.compile(r"Unit test `([^`]+)`")
-_SUBJECT_ROUTES = ("deterministic:named_test", "deterministic:package_status", "deterministic:github_named_ask")
+_SUBJECT_ROUTES = ("deterministic:named_test", "deterministic:package_status", "deterministic:github_named_ask", "deterministic:form_list")
 
 # session -> {"names": [search terms], "test": unit-test name or None, "label": what the user called it}
 _subjects: dict[str, dict] = {}
@@ -63,7 +63,7 @@ def _remembered_subject(sid: str) -> dict | None:
     route = last.get("route") or ""
     if last.get("superseded") or not (route in _SUBJECT_ROUTES or "unittest" in route):
         return None
-    if last.get("route") == "deterministic:github_named_ask" and sid in _subjects:
+    if last.get("route") in ("deterministic:github_named_ask", "deterministic:form_list") and sid in _subjects:
         return _subjects[sid]
     head = _TEST_HEAD_RE.search(last.get("answer") or "")
     if head:

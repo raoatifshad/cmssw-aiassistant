@@ -304,6 +304,22 @@ of read-only Cypher query functions exposed to the LLM via function-calling;
 restricted to `MATCH`/`RETURN` only (`_enforce_read_only` rejects
 MERGE/CREATE/DELETE/SET/REMOVE/DROP/`CALL db.`).
 
+### Question forms (`QUESTION_FORM=off|silent|on`)
+
+With `on`, two kinds of questions are read into a form and answered by fixed queries before the routing below:
+
+1. **What fails in a build** (`build_form.py`, `build_answers.py`): read by code alone. Every word must be known; one unknown word and the
+   routing below answers. Counts follow the IB dashboard, and a build without results is never shown as "0 failing".
+2. **PRs and issues** (`question_form.py`, `question_answers.py`): the small AI model fills in the form in about a second, the code checks it.
+   Every value needs evidence in the question, and every name or number in the question must be used. Anything else goes to the routing below.
+
+Follow-ups keep the earlier form: the AI names only what changes, the code keeps the rest and writes "it" out as the item's number.
+`silent` answers as before and stores what the form would have said (`QuestionFormLog`, removed with the chat);
+`ingestion/summarize_question_form.py` lists the differences.
+
+**A misunderstood question becomes a test case, not a new rule:** add it to `scripts/question_form_cases.json` and run
+`scripts/check_question_form.py`. A new kind of question needs a new field in the form and its query.
+
 ### Request routing (`server/api_server.py`, `server/request_planner.py`)
 
 `POST /api/chat` is a long deterministic-first waterfall, in priority order:

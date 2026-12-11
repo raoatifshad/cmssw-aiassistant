@@ -27,6 +27,17 @@ def _rows(cypher: str, **params) -> list[dict]:
         driver.close()
 
 
+def _stream(cypher: str, **params):
+    """Rows one at a time, for queries that can return millions of rows."""
+    driver = get_driver()
+    try:
+        with driver.session() as session:
+            for row in session.run(cypher, params):
+                yield dict(row)
+    finally:
+        driver.close()
+
+
 def _limit(limit, default: int = 30) -> int:
     try:
         return max(1, min(int(limit), _MAX_ROWS))
@@ -307,7 +318,7 @@ def workflow_history(workflow_id: str, release: str | None = None, arch: str | N
 def flaky_workflows(release: str | None = "20_1", arch: str | None = None, since: str | None = None, primary_only: str | None = "true", limit: str | None = None) -> dict:
     """Workflows that flip between passing and failing: per workflow and architecture, how many flips, failed and passed runs, newest status. Use for 'flip', 'flaky', 'intermittent', 'comes and goes'. Default release 20_1, primary builds, last 14 days; known errors don't count."""
     params = _ib_params(release, None, arch, since, None, None, primary_only, default_days=14)
-    rows = _rows(f"MATCH (ib:IB) WHERE {_IB_WHERE} MATCH (ib)-[:RAN_RELVAL]->(r:RelVal) WHERE r.status IN ['FAILED','PASSED'] AND NOT coalesce(r.known_error,false) "
+    rows = _stream(f"MATCH (ib:IB) WHERE {_IB_WHERE} MATCH (ib)-[:RAN_RELVAL]->(r:RelVal) WHERE r.status IN ['FAILED','PASSED'] AND NOT coalesce(r.known_error,false) "
                  "RETURN ib.tag AS tag, ib.arch AS arch, r.workflow_id AS workflow, r.name AS name, r.status AS status ORDER BY right(ib.tag, 15)", **params)
     tracks: dict = {}
     for row in rows:
@@ -444,19 +455,21 @@ def log_problem_counts(group_by: str = "summary", text: str | None = None, kind:
     until_value = _when(until, end=True)
     prefix = _series_prefix(release)
     needle = text.lower() if text else None
-    rows = _rows("MATCH (p:LogProblem) WHERE right(p.ib_tag, 15) >= $since AND ($until IS NULL OR right(p.ib_tag, 15) <= $until) AND ($prefix IS NULL OR p.ib_tag STARTS WITH $prefix) AND ($arch IS NULL OR p.arch CONTAINS $arch) "
+    rows = _stream("MATCH (p:LogProblem) WHERE right(p.ib_tag, 15) >= $since AND ($until IS NULL OR right(p.ib_tag, 15) <= $until) AND ($prefix IS NULL OR p.ib_tag STARTS WITH $prefix) AND ($arch IS NULL OR p.arch CONTAINS $arch) "
                  "AND ($suite IS NULL OR p.suite = $suite) AND ($kind IS NULL OR p.kind = $kind) AND ($category IS NULL OR toLower(p.category) CONTAINS $category) AND ($in_passed IS NULL OR p.in_passed = $in_passed) AND ($serious IS NULL OR p.serious = $serious) "
                  "AND ($needle IS NULL OR toLower(coalesce(p.summary,'')) CONTAINS $needle OR toLower(coalesce(p.message,'')) CONTAINS $needle OR toLower(coalesce(p.category,'')) CONTAINS $needle) "
-                 "RETURN p.ib_tag AS tag, p.arch AS arch, p.suite AS suite, p.kind AS kind, p.category AS category, p.summary AS summary, left(p.message, 400) AS message, p.count AS count, p.owners[0..3] AS owners, p.in_passed AS in_passed, p.serious AS serious",
+                 "RETURN p.ib_tag AS tag, p.arch AS arch, p.suite AS suite, p.kind AS kind, p.category AS category, p.summary AS summary, CASE WHEN $needle IS NULL THEN null ELSE left(p.message, 400) END AS message, p.count AS count, p.owners[0..3] AS owners, p.in_passed AS in_passed, p.serious AS serious",
                  since=since_value, until=until_value, prefix=prefix, arch=arch or None, suite=suite or None, kind=kind or None, category=category.lower() if category else None, in_passed=_flag(in_passed), serious=_flag(serious), needle=needle)
-    if needle:
-        # whole words: "ucx" is also in host names
-        word = re.compile(r"\b" + re.escape(needle) + r"(?:s|es)?\b", re.IGNORECASE)  # "leak" must find "memory leaks" (a false "none", found 2026-11-05)
-        rows = [r for r in rows if word.search(" ".join(str(r[k] or "") for k in ("summary", "category", "message")))]
+    # whole words: "ucx" is also in host names
+    word = re.compile(r"\b" + re.escape(needle) + r"(?:s|es)?\b", re.IGNORECASE) if needle else None  # "leak" must find "memory leaks" (a false "none", found 2026-11-05)
     keys = {"summary": "summary", "kind": "kind", "category": "category", "tag": "tag", "arch": "arch", "suite": "suite"}
     field = keys.get(group_by, "summary")
     groups: dict = {}
+    total = 0
     for row in rows:
+        if word and not word.search(" ".join(str(row[k] or "") for k in ("summary", "category", "message"))):
+            continue
+        total += 1
         when = row["tag"][-15:]
         entry = groups.setdefault(row[field], {field: row[field], "problems": 0, "occurrences": 0, "builds": set(), "archs": set(), "suites": set(), "first": row["tag"], "last": row["tag"], "example_tests": row["owners"]})
         entry["problems"] += 1
@@ -470,7 +483,7 @@ def log_problem_counts(group_by: str = "summary", text: str | None = None, kind:
             entry["last"] = row["tag"]
     ranked = sorted(groups.values(), key=lambda e: -e["occurrences"])
     newest = _rows("MATCH (r:TestLogRun) WHERE ($prefix IS NULL OR r.ib_tag STARTS WITH $prefix) AND ($suite IS NULL OR r.suite = $suite) AND ($arch IS NULL OR r.arch CONTAINS $arch) RETURN right(r.ib_tag, 15) AS w ORDER BY w DESC LIMIT 1", prefix=prefix, suite=suite or None, arch=arch or None)
-    return {"scope": {"from": since_value, "to": until_value, "release": prefix, "arch": arch, "suite": suite, "text": text, "kind": kind}, "problems": len(rows), "distinct": len(groups), "newest_log_build": newest[0]["w"] if newest else None,
+    return {"scope": {"from": since_value, "to": until_value, "release": prefix, "arch": arch, "suite": suite, "text": text, "kind": kind}, "problems": total, "distinct": len(groups), "newest_log_build": newest[0]["w"] if newest else None,
             "rows": [{**e, "builds": len(e["builds"]), "archs": sorted(e["archs"]), "suites": sorted(e["suites"])} for e in ranked[:_limit(limit, 25)]], "note": "A problem being gone after 'last' means anything only if newest_log_build is later."}
 
 

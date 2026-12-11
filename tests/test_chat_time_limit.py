@@ -42,6 +42,21 @@ class EndpointLimitTests(unittest.TestCase):
                 self.assertEqual(api_server.chat(ChatRequest(question="give me the morning report", session_id="t4")).route, shown)
                 time.sleep(0.9)                        # the late check ends before the patches do
 
+    def test_a_better_answer_than_the_rules_gets_less_time(self):
+        seen = {}
+
+        def investigated(sid, question, standalone, fallback):
+            seen["left"] = seconds_left()
+            return _response("new")
+
+        for route, low, high in (("capability:x", 20, 30), (api_server._NEEDS_AI_ROUTE, 80, 90)):
+            first = ChatResponse(answer="found by the rules", session_id="t5", route=route, citations=[])
+            with patch.object(api_server, "AI_SUPERVISOR_ENABLED", True), patch.object(api_server, "_llm_client", MagicMock()), patch.object(api_server, "_chat", return_value=first), \
+                    patch.object(api_server, "_store_chat_turns"), patch.object(api_server, "_ai_judged", return_value={"fits": False, "problem": "another topic", "standalone_question": ""}), \
+                    patch.object(api_server, "_ai_routed", return_value={"standalone": "give me the morning report", "known": ""}), patch.object(api_server, "_ai_investigated", investigated):
+                api_server.chat(ChatRequest(question="give me the morning report", session_id="t5"))
+            self.assertTrue(low < seen["left"] <= high, (route, seen))
+
     def test_an_answer_in_time_is_returned_unchanged(self):
         with patch.object(api_server, "_chat_within_limit", return_value=_response("fine")):
             self.assertEqual(api_server.chat(ChatRequest(question="q", session_id="t2")).answer, "fine")
