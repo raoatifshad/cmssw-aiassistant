@@ -14119,16 +14119,22 @@ def _history_line(recurrence: dict) -> str:
 
 
 def _open_issues_naming_workflow(workflow_id: str, limit: int = 3) -> list[dict]:
-    """Open cmssw Issues naming the workflow as a whole number ("38551.85", not "138551.85"), title matches first."""
+    """Open cmssw Issues naming the workflow as a whole number ("38551.85", not "138551.85", "v38551.85.1" or "38551.85%"):
+    in the title, or in the text of an issue about workflows or next to a workflow word ("1.0 GeV" is no workflow). Title matches first."""
+    exact = rf"(?<![\w.]){re.escape(workflow_id)}(?![\w%]|\.\d)"
     try:
         rows = _run_query("MATCH (i:Issue {repo:'cmssw'}) WHERE toLower(coalesce(i.state, '')) = 'open' AND (i.title CONTAINS $w OR i.body CONTAINS $w) "
-                          "RETURN i.number AS number, i.title AS title, i.body AS body, i.title CONTAINS $w AS in_title ORDER BY in_title DESC, number DESC LIMIT 20",
-                          {"w": workflow_id})
+                          "AND (i.title =~ $re OR i.body =~ $re) "
+                          "RETURN i.number AS number, i.title AS title, i.body AS body ORDER BY i.title =~ $re DESC, number DESC LIMIT 50",
+                          {"w": workflow_id, "re": f"(?s).*{exact}.*"})
     except Exception as exc:
         print(f"WARNING: open issues for {workflow_id} not searched: {exc}")
         return []
-    exact = re.compile(rf"(?<![\d.]){re.escape(workflow_id)}(?![\d])")
-    return [{"number": r["number"], "title": r["title"]} for r in rows if exact.search(r["title"] or "") or exact.search(r["body"] or "")][:limit]
+    near = re.compile(rf"(?:workflows?|wfs?|relvals?|matrix|-l)\b[^.\n]{{0,60}}{exact}|{exact}[^\n]{{0,15}}\b(?:workflows?|wf|relvals?)\b", re.IGNORECASE)
+    about_workflows = re.compile(r"\b(?:workflows?|wfs?|relvals?)\b", re.IGNORECASE)
+    found = [r for r in rows if re.search(exact, r["title"] or "") or near.search(r["body"] or "")
+             or about_workflows.search(r["title"] or "") and re.search(exact, r["body"] or "")]
+    return [{"number": r["number"], "title": r["title"]} for r in found][:limit]
 
 
 _DAS_ERROR_EXPLANATION = (

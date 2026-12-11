@@ -5658,13 +5658,22 @@ class OpenIssueForWorkflowContextTests(unittest.TestCase):
 
 class WorkflowWhyNamesOpenIssueTests(unittest.TestCase):
     def test_open_issues_naming_the_workflow_as_a_whole_number(self):
+        import re as _re
         from server import api_server as a
-        rows = [{"number": 52642, "title": "RelVal `38551.85` failing with `Das Error` both on ARM/x86-64", "body": "", "in_title": True},
-                {"number": 50000, "title": "Something else", "body": "see 138551.85 and 38551.851", "in_title": False},
-                {"number": 49999, "title": "Old DAS problems", "body": "also 38551.85 here", "in_title": False}]
-        with patch.object(a, "_run_query", return_value=rows):
-            self.assertEqual([r["number"] for r in a._open_issues_naming_workflow("38551.85")], [52642, 49999])
+        texts = {52642: "RelVal `38551.85` failing with `Das Error` both on ARM/x86-64", 50000: "Other: see 138551.85 and 38551.851",
+                 49999: "Old: also workflow 38551.85 here", 49998: "Other: release v38551.85.1", 49997: "Other: 38551.85% of jobs",
+                 49996: "Other: 38551.85 GeV", 49995: "Many RelVals failing: | 38551.85 | DAS |"}
 
+        def run(cypher, params):   # the filter as Neo4j applies it (Java regex = Python here); titles before ":" are the title
+            rows = [{"number": n, "title": t.split(":")[0] if ":" in t else t, "body": t} for n, t in sorted(texts.items(), reverse=True)]
+            return [r for r in rows if _re.fullmatch(params["re"], r["title"]) or _re.fullmatch(params["re"], r["body"])]
+        with patch.object(a, "_run_query", side_effect=run):
+            self.assertEqual([r["number"] for r in a._open_issues_naming_workflow("38551.85", limit=5)], [52642, 49999, 49995])
+        texts.clear()
+        texts.update({1: "Other: release v1.0.3 is out", 2: "Other: 25.0% slower", 3: "DAS: workflow 1.0 fails", 4: "Other: a 1.0 GeV cut"})
+        with patch.object(a, "_run_query", side_effect=run):
+            self.assertEqual([r["number"] for r in a._open_issues_naming_workflow("1.0")], [3])
+            self.assertEqual(a._open_issues_naming_workflow("25.0"), [])
 
 class WorkflowHistoryLineTests(unittest.TestCase):
     def test_one_count_per_kind_since_the_data_starts(self):
