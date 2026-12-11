@@ -5621,9 +5621,6 @@ class IbComparisonAnswerTests(unittest.TestCase):
         )
 
 
-if __name__ == "__main__":
-    unittest.main()
-
 class OpenIssueForWorkflowContextTests(unittest.TestCase):
     """ "is there any PR or issue open?" right after a workflow question searches the Issues for that workflow too."""
 
@@ -5793,3 +5790,7 @@ class RejectedAnswerKeepsWorkflowTests(unittest.TestCase):
         self.assertIsNone(a._conversation_workflow("is issue #52723 still open?", "s-own"))
         self.assertIsNone(a._conversation_workflow("why does 539.0 fail?", "s-own"))
         a._last_workflow_contexts.pop("s-own", None)
+
+
+if __name__ == "__main__":
+    unittest.main()

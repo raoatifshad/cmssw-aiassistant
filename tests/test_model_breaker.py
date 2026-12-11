@@ -46,9 +46,6 @@ class QuickCallsCountTests(unittest.TestCase):
         a._investigation_breaker.reset()
 
 
-if __name__ == "__main__":
-    unittest.main()
-
 
 class FirstReplyTests(unittest.TestCase):
     """A first investigation reply that is too slow: the backup model goes on in the same answer, and the slow model is counted."""
@@ -81,3 +78,7 @@ class FirstReplyTests(unittest.TestCase):
         session, _ = self._session(lambda **r: SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(tool_calls=None, content="ok"))]), told)
         self.assertEqual(session.ask("why?"), "ok")
         self.assertEqual((told, session.model), ([("glm-x", True)], "glm-x"))
+
+
+if __name__ == "__main__":
+    unittest.main()
