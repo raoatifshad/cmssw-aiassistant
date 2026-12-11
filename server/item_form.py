@@ -12,16 +12,16 @@ _VOCABULARY = word_lists.words("item_vocabulary")
 
 _WORKFLOW_RE = re.compile(r"(?<![\w.])(\d{1,6}\.\d{1,4})(?![\w.])")
 _UNIT_TEST_RE = re.compile(r"\b(test[A-Z]\w+|\w+_t\b)")
-_PACKAGE_RE = re.compile(r"\b([A-Z]\w+/[A-Z]\w+)\b(?!/)")
+_PACKAGE_RE = re.compile(r"\b(?!CMSSW/)([A-Z]\w+/[A-Z]\w+)\b(?!/)")
 # asks for something inside the item, not about the item
 _COMPARED_RE = re.compile(r"\b(?:new|newly|regressions?|previous|compared?|than|vs)\b", re.IGNORECASE)
 _NEWEST_RE = re.compile(r"\b(?:lat\w*st|lates|last|newest|current\w*|most\s+recent)\b", re.IGNORECASE)
-_INSIDE_RE = re.compile(r"\bwhich\s+(?:tests?|ones?|steps?|modules?|errors?)\b", re.IGNORECASE)
+_INSIDE_RE = re.compile(r"\b(?:which|what)\s+(?:tests?|ones?|steps?|modules?|errors?)\b|\bwhat\s+did\b.*\bfail\s+with\b|\ball\s+(?:the\s+)?(?:ibs?|builds?|arch\w*|releases?|flavou?rs?)\b", re.IGNORECASE)
 # a question about GitHub items is the PR and issue form's
 _REPORTED_RE = re.compile(r"\b(?:report\w*|known|issues?|prs?|pull|github|ticket\w*|caus\w+|broke\w*|mention\w*|related|fix(?:es)?\b)", re.IGNORECASE)
 _OPERATIONS = (   # the first that matches
-    ("count", r"\bhow\s+(?:many\s+times|often)\b|\bnumber\s+of\s+times\b"),
-    ("since", r"\bsince\s+when\b|\bwhen\b.*\b(?:start|begin|began|first)\b|\bfirst\s+fail\w*|\bfail\w*\s+before\b|\bever\s+fail"),
+    ("count", r"\bhow\s+(?:many\s+(?:\S+\s+){0,2}?(?:times|ibs?|builds?)|often)\b|\bnumber\s+of\s+times\b"),
+    ("since", r"\bsince\s+when\b|\bwhen\b.*\b(?:start|begin|began|first)\b|\bfirst\s+fail\w*|\bfail\w*\s+before\b|\bever\s+(?:fail|pass)|\blast\s+pass"),
     ("exit_code", r"\bexit\s*codes?\b|\bexitcodes?\b"),
     ("where", r"\bwhere\b|\bin\s+which\s+(?:ibs?|builds?|arch\w*|releases?|flavou?rs?)\b"),
     ("why", r"\bwhy\b"),
@@ -70,7 +70,7 @@ def read(question: str) -> Reading:
         return Reading("other", reason="nothing asked about it")   # "show workflow 180.1"
     p = found.period
     return Reading("form", form={**DEFAULTS, **named, "item_kind": item[0], "item": item[1], "operation": operation,
-                                 "newest": not named["tag"] and not p and bool(_NEWEST_RE.search(rest)),
+                                 "newest": not named["tag"] and not p and operation != "since" and bool(_NEWEST_RE.search(rest)),
                                  "period": p and {"start": p.start.isoformat(), "end": p.end.isoformat(), "label": p.label(), "words": p.words}})
 
 

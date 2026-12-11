@@ -22,7 +22,9 @@ class ItemFormTests(unittest.TestCase):
         for question, operation in (("why is workflow 512.0 failing on aarch64", "why"), ("where is 1.0 failing?", "where"),
                                     ("since when is workflow 537.0 failing", "since"), ("when did 10804.31 start failing in 14_2?", "since"),
                                     ("how many times has 539.0 failed this week?", "count"), ("what exit code did 4.17 have", "exit_code"),
-                                    ("is workflow 1.0 ok?", "status"), ("did 537.0 fail on 2026-11-02?", "status")):
+                                    ("is workflow 1.0 ok?", "status"),
+                                    ("has 539.0 ever passed in ASAN?", "since"), ("when did 10805.31 last pass on el9_amd64_gcc14?", "since"),
+                                    ("how many builds had 537.0 failing", "count"), ("did 537.0 fail on 2026-11-02?", "status")):
             self.assertEqual(self.form(question)["operation"], operation, question)
 
     def test_item_and_scope(self):
@@ -44,7 +46,8 @@ class ItemFormTests(unittest.TestCase):
     def test_not_for_the_form(self):
         for question in ("is there an issue for workflow 1048.0 failing in 20_1?", "which PR could have caused the 10805.31 failure?",
                          "136.905 failed in CMSSW_20_1_X_2026-11-10-1100, is that new?", "FWCore/Integration failing on aarch64, which test?",
-                         "show workflow 180.1", "why do 1.0 and 2.0 fail?", "why are the clang warnings in 1.0?", "what failed in the latest IB?",
+                         "show workflow 180.1", "what step does 141.008 fail at on ASAN?", "what did 7.5 fail with in 20_1?",
+                         "is 537.0 failing in all IBs", "is CMSSW/Something failing", "why do 1.0 and 2.0 fail?", "why are the clang warnings in 1.0?", "what failed in the latest IB?",
                          "did 1.0 fail in CMSSW_20_1_X_2026-11-02-1100 last week?", "1.0 fails\nTraceback"):
             self.assertEqual(item_form.read(question).kind, "other", question)
 
