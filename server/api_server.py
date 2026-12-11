@@ -10,6 +10,7 @@ Run:
 import contextvars
 import json
 import os
+import functools
 import re
 import sys
 import threading
@@ -56,7 +57,7 @@ from server import test_log_ingest  # noqa: E402
 from graph.analytics import _github_data_reach, default_ib, neighbour_build, newest_complete_primary, partial_builds, pr_files, pr_origin, relval_counts  # noqa: E402
 from graph.github_reader import read_github_item, read_pr_changes  # noqa: E402
 from graph.tools import _run_query  # noqa: E402
-from server import answer_stats, build_answers, build_form, cause_pipeline, github_ask, investigation, question_answers, question_form  # noqa: E402
+from server import answer_stats, build_answers, build_form, cause_pipeline, flavours, github_ask, investigation, question_answers, question_form  # noqa: E402
 from server.agent import (  # noqa: E402
     ANSWER_DEADLINE,
     seconds_left,
@@ -12018,40 +12019,42 @@ def _exit_code_meaning_answer(question: str) -> str | None:
     return "\n".join(lines)
 
 
-# Static reference: what each CMSSW_20_1 sub-IB flavour is, from cms-bot's
-# config.map (github.com/cms-sw/cms-bot/blob/master/config.map, checked
-# 2026-10-06) -- the file that defines every IB queue's CMSDIST branch and
-# BUILD_OPTS. Only expansions the config itself makes unambiguous are spelled
-# out; everything else quotes the configured branch/options verbatim. Not IB
-# results data -- background for "what does ASAN mean" questions, which the
-# shifter docs don't cover (found live 2026-10-06: "what is a sub-IB and what
-# does ASAN mean" got the generic "couldn't match" menu).
-_IB_VARIANT_GLOSSARY = {
-    "ASAN": "AddressSanitizer build (memory-error detection); CMSDIST `IB/CMSSW_20_1_X/master`, BUILD_OPTS `no-lto,estats`; not built every day",
-    "UBSAN": "UndefinedBehaviorSanitizer build; CMSDIST `IB/CMSSW_20_1_X/master`, BUILD_OPTS `no-lto,estats`; not built every day",
-    "DBG": "debug build; CMSDIST `IB/CMSSW_20_1_X/master`; not built every day",
-    "NONLTO": "built without link-time optimisation; BUILD_OPTS `no-lto,microarchs:x86-64-v2,estats`",
-    "CLANG": "built with the Clang compiler; CMSDIST `IB/CMSSW_20_1_X/clang`, BUILD_OPTS `no-lto,estats`",
-    "DEVEL": "development branch of the externals/toolchain; CMSDIST `IB/CMSSW_20_1_X/devel`, BUILD_OPTS `warnings,microarchs:x86-64-v2,estats`",
-    "MULTIARCHS": "micro-architecture build; BUILD_OPTS `microarchs:x86-64-v2,estats`",
-    "MULTIARCHSV4": "micro-architecture build targeting x86-64-v4; BUILD_OPTS `microarchs:x86-64-v4,estats`; not built every day",
-    "ROOT6": "built against ROOT's development branch; CMSDIST `IB/CMSSW_20_1_X/rootmaster`",
-    "ROOT640": "built against ROOT 6.40; CMSDIST `IB/CMSSW_20_1_X/root640`",
-    "GEANT4": "Geant4 variant; CMSDIST `IB/CMSSW_20_1_X/g4`, BUILD_OPTS `no-vecgeom,estats`",
-    "G4VECGEOM": "Geant4 with VecGeom; CMSDIST `IB/CMSSW_20_1_X/g4`",
-    "G4ADEPT": "Geant4 AdePT variant; CMSDIST `IB/CMSSW_20_1_X/g4adept`, BUILD_OPTS `no-biglib,no-lto,estats`",
-    "CUDART": "CUDA-runtime variant; CMSDIST `IB/CMSSW_20_1_X/cudart`",
-    "PY314": "built with Python 3.14; CMSDIST `IB/CMSSW_20_1_X/py314`, 11:00 builds only",
-    "CPP23": "built as C++23; BUILD_OPTS `cpp23,without:cuda,...`, 11:00 builds only",
-    "CXXMODULE": "C++-modules build; CMSDIST `IB/CMSSW_20_1_X/rootmodule`",
-    # found 2026-11-03: these four have IBs in the graph but were unknown here, so "the
-    # ROOT642 IB" was answered for the whole primary IB
-    "ROOT642": "built against ROOT 6.42 (newer than the cms-bot `config.map` copy used here, so no queue "
-               "details)",
-    "EVTGEN3": "EvtGen 3 variant; CMSDIST `IB/CMSSW_20_1_X/evtgen3`, Sunday and Wednesday 23:00 builds",
-    "TF": "TensorFlow variant; CMSDIST `IB/CMSSW_20_1_X/tf`, with GPU RelVals; 11:00 builds on Mon/Wed/Fri",
-    "ROCK": "AMD ROCm (TheRock) variant; CMSDIST `IB/CMSSW_20_1_X/therockrocm`, with GPU RelVals",
-}
+_CONFIG_MAP_DAYS = ("Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday")
+
+
+def _glossary_names() -> list[str]:
+    return sorted(set(flavours.MEANINGS) | set(_variant_names()), key=len, reverse=True)
+
+
+def _series_key(series: str) -> tuple[int, ...]:
+    return tuple(int(n) for n in re.findall(r"\d+", series))
+
+
+def _queue_schedule(row: dict) -> str:
+    days = [_CONFIG_MAP_DAYS[int(d)] for d in (row.get("build_day") or "").split(",") if d.strip().isdigit() and int(d) < 7]
+    hours = [f"{int(h):02d}:00" for h in (row.get("build_hour") or "").split(",") if h.strip().isdigit()]
+    text = ", ".join(days) if days else "every day"
+    return text + (" at " + " and ".join(hours) if hours else "")
+
+
+def _queue_line(row: dict) -> str:
+    parts = [f"CMSDIST `{row['cmsdist_tag']}`" if row.get("cmsdist_tag") else None,
+             f"options `{row['build_opts']}`" if row.get("build_opts") else None,
+             f"extra tests `{row['additional_tests']}`" if row.get("additional_tests") else None]
+    return f"`{row['arch']}` (" + ", ".join(p for p in parts if p) + ")"
+
+
+def _flavour_queues_text(rows: list[dict]) -> str:
+    """The newest release series' config.map lines of one flavour, e.g. 'CMSSW_20_1: `el9_amd64_gcc14` (...); Monday at 23:00'."""
+    enabled = [r for r in rows if not r.get("disabled")]
+    pool = enabled or rows
+    series = max((r["series"] for r in pool), key=_series_key)
+    lines = sorted((r for r in pool if r["series"] == series), key=lambda r: r["arch"])
+    schedules = sorted({_queue_schedule(r) for r in lines})
+    text = f"{series}: " + ", ".join(_queue_line(r) for r in lines) + "; built " + "; ".join(schedules)
+    return text + ("; disabled in config.map" if not enabled else "")
+
+
 _IB_VARIANT_QUESTION_RE = re.compile(
     r"\b(?:what(?:'s| is| are| does)|mean(?:s|ing)?|stand\s+for|explain|difference|definition)\b", re.IGNORECASE
 )
@@ -12659,7 +12662,7 @@ def _basic_term_answer(question: str) -> str | None:
 def _ib_variant_glossary_answer(question: str) -> str | None:
     if not _IB_VARIANT_QUESTION_RE.search(question):
         return None
-    named = [v for v in _IB_VARIANT_GLOSSARY if re.search(rf"(?<![A-Za-z0-9]){v}(?![A-Za-z0-9])", question)]
+    named = [v for v in _glossary_names() if re.search(rf"(?<![A-Za-z0-9]){v}(?![A-Za-z0-9])", question)]
     asks_sub_ib = re.search(r"\bsub[\s-]*ibs?\b|\b(?:ib\s+)?(?:variants?|flavou?rs?)\b", question, re.IGNORECASE)
     if not named and not asks_sub_ib:
         return None
@@ -12675,12 +12678,31 @@ def _ib_variant_glossary_answer(question: str) -> str | None:
             "flavour of primary IB `CMSSW_20_1_X_2026-10-05-2300`. Each has its own build, RelVal and unit-test "
             "results (never merged into the primary's numbers), and several flavours are not built every day."
         )
-    for variant in named or sorted(_IB_VARIANT_GLOSSARY):
-        lines.append(f"- **{variant}**: {_IB_VARIANT_GLOSSARY[variant]}.")
-    lines.append(
-        "\nSource: cms-bot `config.map` (the IB queue definitions), as of 2026-10-06 -- background reference, not "
-        "imported IB results."
-    )
+    found = flavours.queues(sorted(set(named) or set(_glossary_names())))
+    rows = found or []
+    by_flavour: dict[str, list[dict]] = {}
+    for row in rows:
+        by_flavour.setdefault(row["flavour"], []).append(row)
+    if named:
+        shown = sorted(named)
+    elif by_flavour:
+        newest = max((r["series"] for r in rows if not r.get("disabled")), key=_series_key, default=None)
+        shown = sorted(f for f, rs in by_flavour.items() if any(r["series"] == newest and not r.get("disabled") for r in rs))
+    else:
+        shown = sorted(flavours.MEANINGS)
+    for variant in shown:
+        meaning = flavours.MEANINGS.get(variant)
+        if variant in by_flavour:
+            details = _flavour_queues_text(by_flavour[variant])
+        else:
+            details = "not in cms-bot's `config.map` now" if found is not None else None
+        lines.append(f"- **{variant}**: " + ("; ".join(p for p in (meaning, details) if p) or "no short meaning written down") + ".")
+    commit = next((r.get("source_commit") for r in rows if r.get("source_commit")), None)
+    if found is not None:
+        lines.append(f"\nBuild settings: cms-bot `config.map` (the IB queue definitions{', commit ' + commit if commit else ''}). "
+                     "The short meanings are written by hand. Background reference, not imported IB results.")
+    else:
+        lines.append("\nBuild settings from cms-bot `config.map` could not be read right now; the short meanings are written by hand.")
     return "\n".join(lines)
 
 
@@ -13241,25 +13263,25 @@ def _with_variant_ib_context(question: str) -> str:
         return question
     # "20_1 G4ADEPT unit tests", "148.0 in 13_0_HeavyIon" (found 2026-11-06: the primary and other flavours, "✅ clean" without
     # G4ADEPT, which had a failure; a dead end): that series' newest build of the flavour with results
-    named = re.search(rf"(?<![\w.-])(?:CMSSW_)?(\d{{1,2}})_(\d{{1,2}})[\s_]+({_ALL_VARIANTS_RE})(?![A-Za-z0-9])", question, re.IGNORECASE)
+    named = re.search(rf"(?<![\w.-])(?:CMSSW_)?(\d{{1,2}})_(\d{{1,2}})[\s_]+({_all_variants_re()})(?![A-Za-z0-9])", question, re.IGNORECASE)
     if named:
         flavour = _flavour_in(named.group(3))
         tag = _newest_flavour_tag(flavour, (int(named.group(1)), int(named.group(2)))) if flavour else None
         if tag:
             return f"{question} {tag}"
     match = re.search(
-        r"(?<![A-Za-z0-9])(" + "|".join(sorted(_IB_VARIANT_GLOSSARY, key=len, reverse=True)) + r")(?![A-Za-z0-9])"
+        r"(?<![A-Za-z0-9])(" + "|".join(_glossary_names()) + r")(?![A-Za-z0-9])"
         r"(?i:\s+(?:sub[\s-]*)?(?:ibs?|builds?|variant|flavou?r|latest|newest)|\b[^?!]{0,30}\b(?:latest|newest)\s+(?:build|ib|release)\b)",
         question,
     ) or re.search(
         # "MULTIARCHSV4 latest relval failures" answered for the primary IB, "NONLTO warnings in the
         # latest build?" dead-ended (found 2026-11-04)
-        r"(?i:\b(?:latest|newest)\s+)(" + "|".join(sorted(_IB_VARIANT_GLOSSARY, key=len, reverse=True)) + r")(?![A-Za-z0-9])",
+        r"(?i:\b(?:latest|newest)\s+)(" + "|".join(_glossary_names()) + r")(?![A-Za-z0-9])",
         question,
     ) or (not re.search(r"(?<![\d.])\d{1,8}\.\d{1,7}(?![\d.])", question) and re.search(
         # "how many unit tests failed in ASAN?" (found 2026-11-03: every variant was listed);
         # not "is 539.0 failing only in ASAN?" -- that is about the workflow, everywhere
-        r"(?i:\b(?:in|for|on)\s+(?:the\s+)?)(" + "|".join(sorted(_IB_VARIANT_GLOSSARY, key=len, reverse=True)) + r")"
+        r"(?i:\b(?:in|for|on)\s+(?:the\s+)?)(" + "|".join(_glossary_names()) + r")"
         r"(?![A-Za-z0-9_])\s*[?.!]*\s*$",
         question,
     ))
@@ -14566,11 +14588,11 @@ def _test_log_question_answer(question: str, session_id: str, original_question:
     if not whens:
         return f"No raw IB test logs are imported for `{series}_X` yet."
     # a build flavour named ("the UBSAN IB"): its own builds with logs, its own problems only
-    flavour = next((v for v in _VARIANT_NAMES if re.search(rf"\b{v}\b", IB_TAG_RE.sub(" ", original_question or question),
+    flavour = next((v for v in _variant_names() if re.search(rf"\b{v}\b", IB_TAG_RE.sub(" ", original_question or question),
                                                             re.IGNORECASE)), None)
     if not flavour and tag_match:
         named_variant = re.match(r"CMSSW_\d+_\d+_([A-Z0-9]+)_X_", tag_match.group(1))
-        flavour = named_variant.group(1) if named_variant and named_variant.group(1) in _VARIANT_NAMES else None
+        flavour = named_variant.group(1) if named_variant and named_variant.group(1) in _variant_names() else None
     flavour_whens: list[str] = []
     if flavour:
         flavour_whens = sorted({t.rsplit("_X_", 1)[-1] for t in tags if t.startswith(f"{series}_{flavour}_X_")}, reverse=True)
@@ -14706,8 +14728,15 @@ def _test_log_question_answer(question: str, session_id: str, original_question:
     return "\n".join(lines)
 
 
-_VARIANT_NAMES = ("ASAN", "UBSAN", "CLANG", "CPP23", "CUDART", "DBG", "DEVEL", "EVTGEN3", "G4ADEPT", "G4VECGEOM",
-                  "GEANT4", "MULTIARCHSV4", "MULTIARCHS", "NONLTO", "PY314", "ROOT642", "ROOT640", "ROOT6", "TF", "ROCK")
+def _variant_names() -> tuple[str, ...]:
+    """Flavours matched in any letter case here; HI and HLT also name trigger and heavy-ion workflows."""
+    return flavours.any_case(frozenset({"HI", "HLT"}))
+
+
+@functools.lru_cache(maxsize=64)
+def _flavour_re(template: str, names: tuple[str, ...], flags: int) -> re.Pattern:
+    """template with {FLAVOURS} replaced by the names, longest first."""
+    return re.compile(template.replace("{FLAVOURS}", "(" + "|".join(sorted(map(re.escape, names), key=len, reverse=True)) + ")"), flags)
 _FLAVOUR_CATALOG_RE = re.compile(
     r"\b(?:which|what|list|all)\b[^?!]{0,25}\b(?:ib\s+)?(?:flavou?rs?|variants?|sub-?ibs|build\s+types|kinds?\s+of\s+ibs?|"
     r"types?\s+of\s+ibs?)\b", re.IGNORECASE)
@@ -14720,7 +14749,7 @@ def _ib_flavour_answer(question: str) -> str | None:
     """ "which IB flavours exist for 20_1?" / "is the EVTGEN3 IB still built?" -- found 2026-10-16
     getting "my lookups came back empty" and a raw empty list_ib_tags dump."""
     catalog = _FLAVOUR_CATALOG_RE.search(question)
-    named = [v for v in _VARIANT_NAMES if re.search(rf"\b{v}\b", question, re.IGNORECASE)]
+    named = [v for v in _variant_names() if re.search(rf"\b{v}\b", question, re.IGNORECASE)]
     still = _FLAVOUR_STILL_RE.search(question)
     if not catalog and not (named and still):
         return None
@@ -14798,7 +14827,7 @@ def _variant_day_failure_answer(question: str, session_id: str) -> tuple[str, li
     if re.search(r"\b(?:prs?|pull requests?|issues?|github|workflow|wf)\b|(?<![\w.])\d{1,8}\.\d{1,7}(?![\w.])",
                  question, re.IGNORECASE):
         return None
-    variant = next((v for v in _VARIANT_NAMES if re.search(rf"(?<![A-Za-z0-9]){v}(?![A-Za-z0-9])", question, re.IGNORECASE)), None)
+    variant = next((v for v in _variant_names() if re.search(rf"(?<![A-Za-z0-9]){v}(?![A-Za-z0-9])", question, re.IGNORECASE)), None)
     if not variant or not re.search(r"\b(?:ib|ibs|build|builds|sub-?ib|release|flavou?r|variant)\b", question, re.IGNORECASE):
         return None
     today = datetime.now()
@@ -14943,7 +14972,7 @@ def _dated_flavour_question(question: str) -> str | None:
     """The question with the exact build added: "the CLANG IB of 2026-11-03 23:00" was answered with the newest CLANG build, of another day (found 2026-11-05 by the audit). A date someone wrote is that build. None if it doesn't apply or that build isn't imported: the scope guard then says so."""
     if IB_TAG_RE.search(question):
         return None
-    named = [v for v in _VARIANT_NAMES if re.search(rf"\b{v}\b", question, re.IGNORECASE)]
+    named = [v for v in _variant_names() if re.search(rf"\b{v}\b", question, re.IGNORECASE)]
     written = re.search(r"\b(20\d{2}-\d{2}-\d{2})(?:[ T,-]+(?:at\s+)?(\d{1,2})[:.h]?(\d{2}))?\b", question)
     if not named or not written:
         return None
@@ -14975,7 +15004,7 @@ def _date_tag_context(question: str) -> tuple[str, str | None]:
     the newest IB of another day."""
     if IB_TAG_RE.search(question) or not _DATE_INTENT_RE.search(question):
         return question, None
-    if any(re.search(rf"\b{v}\b", question, re.IGNORECASE) for v in _VARIANT_NAMES):
+    if any(re.search(rf"\b{v}\b", question, re.IGNORECASE) for v in _variant_names()):
         return question, None  # "why did the CLANG IB fail yesterday": the variant/day handler
     if re.search(r"\b(?:prs?|pull\s+requests?|issues?|merged|week|days|since|between|compare)\b", question, re.IGNORECASE) or _DATE_SPAN_RE.search(question):
         return question, None
@@ -15400,7 +15429,7 @@ def _pr_broke_answer(question: str) -> str | None:
     if not match:
         return None
     number = int(match.group(1) or match.group(2))
-    flavour = next((v for v in _VARIANT_NAMES if re.search(rf"\b{v}\b", question, re.IGNORECASE)), None)
+    flavour = next((v for v in _variant_names() if re.search(rf"\b{v}\b", question, re.IGNORECASE)), None)
     driver = get_driver()
     try:
         with driver.session() as session:
@@ -15467,14 +15496,10 @@ def _pr_broke_answer(question: str) -> str | None:
     return "\n".join(lines)
 
 
-_VARIANT_WORDS = r"(ASAN|UBSAN|CLANG|CPP23|CUDART|DBG|DEVEL|EVTGEN3|G4ADEPT|G4VECGEOM|GEANT4|MULTIARCHSV4|MULTIARCHS|NONLTO|PY314|ROOT642|ROOT640|ROOT6|TF|ROCK)"
-_COMPARE_DAYS_RE = re.compile(
-    r"\bcompare\b[^?!]{0,20}?\b" + _VARIANT_WORDS + r"\b[^?!]{0,10}?\b(today|yesterday)\b[^?!]{0,25}?\b"
-    r"(?:with|and|to|vs\.?|versus)\s+(?:the\s+)?(yesterday|the\s+day\s+before|day\s+before|the\s+previous\s+day)\b",
-    re.IGNORECASE)
-_COMPARE_FLAVOUR_PRIMARY_RE = re.compile(
-    r"\bcompare\b[^?!]{0,10}?\b" + _VARIANT_WORDS + r"\b[^?!]{0,30}?\b(?:with|and|to|vs\.?|versus)\s+(?:the\s+)?"
-    r"(?:default|primary|normal|main|regular)\b[^?!]{0,30}?\b(\d{4}-\d{2}-\d{2}-\d{4})\b", re.IGNORECASE)
+_COMPARE_DAYS = (r"\bcompare\b[^?!]{0,20}?\b{FLAVOURS}\b[^?!]{0,10}?\b(today|yesterday)\b[^?!]{0,25}?\b"
+                 r"(?:with|and|to|vs\.?|versus)\s+(?:the\s+)?(yesterday|the\s+day\s+before|day\s+before|the\s+previous\s+day)\b")
+_COMPARE_FLAVOUR_PRIMARY = (r"\bcompare\b[^?!]{0,10}?\b{FLAVOURS}\b[^?!]{0,30}?\b(?:with|and|to|vs\.?|versus)\s+(?:the\s+)?"
+                            r"(?:default|primary|normal|main|regular)\b[^?!]{0,30}?\b(\d{4}-\d{2}-\d{2}-\d{4})\b")
 
 
 def _with_newest_flavour_compare_tags(question: str, session, prefix: str) -> str:
@@ -15484,7 +15509,7 @@ def _with_newest_flavour_compare_tags(question: str, session, prefix: str) -> st
     # a shift summary from the primary to its own sub-IB, "none imported yet in the primary build"; a clarification)
     if IB_TAG_RE.search(question) or not _FLAVOUR_PAIR_WORDS_RE.search(question):
         return question
-    flavours = [v for v in _VARIANT_NAMES if re.search(rf"(?<![A-Za-z0-9]){v}(?![A-Za-z0-9])", question, re.IGNORECASE)]
+    flavours = [v for v in _variant_names() if re.search(rf"(?<![A-Za-z0-9]){v}(?![A-Za-z0-9])", question, re.IGNORECASE)]
     with_primary = bool(re.search(r"\b(?:default|primary|normal|main|regular)\b", question, re.IGNORECASE))
     if not (len(flavours) == 2 or (len(flavours) == 1 and with_primary)):
         return question
@@ -15517,7 +15542,7 @@ def _with_relative_compare_tags(question: str) -> str:
     builds, and an LLM dead end)."""
     if len(IB_TAG_RE.findall(question)) >= 2:
         return question
-    match = _COMPARE_FLAVOUR_PRIMARY_RE.search(question)
+    match = _flavour_re(_COMPARE_FLAVOUR_PRIMARY, _variant_names(), re.IGNORECASE).search(question)
     driver = None
     try:
         driver = get_driver()
@@ -15528,7 +15553,7 @@ def _with_relative_compare_tags(question: str) -> str:
             if match:
                 flavour, when = match.group(1).upper(), match.group(2)
                 return f"compare {prefix}_X_{when} and {prefix}_{flavour}_X_{when}"
-            match = _COMPARE_DAYS_RE.search(question)
+            match = _flavour_re(_COMPARE_DAYS, _variant_names(), re.IGNORECASE).search(question)
             if not match:
                 return _with_newest_flavour_compare_tags(question, session, prefix)
             from zoneinfo import ZoneInfo
@@ -15708,11 +15733,9 @@ _FOLLOW_UP_FIXED_RE = re.compile(
 _LOOSE_ARCH_RESULTS_RE = re.compile(
     r"^\s*(el\d+|slc\d+|aarch64|arm64|riscv\w*)\s+(?:(?:latest|newest)\s*)?(?:results?|status|failures?|ib|build)?\s*[?.!]*\s*$",
     re.IGNORECASE)
-_FOLLOW_UP_FLAVOUR_RE = re.compile(
-    # "same in the main 20_1 build?" (found 2026-11-11, item R3: "I couldn't match that" after the failures of a ROOT6 build)
-    r"^\s*(?:and|what\s+about|how\s+about|same\s+for|same\s+(?:in|on)|(?:is\s+(?:it|that)\s+)?the\s+same\s+(?:in|on)|and\s+what\s+about|and\s+for|also\s+for)\b[^?!]{0,30}?"
-    r"\b(ASAN|UBSAN|CLANG|CPP23|CUDART|DBG|DEVEL|EVTGEN3|G4ADEPT|G4VECGEOM|GEANT4|MULTIARCHSV4|MULTIARCHS|NONLTO|"
-    r"PY314|ROOT642|ROOT640|ROOT6|TF|ROCK|primary|default|main|normal|regular)\b[^?!]{0,20}[?.!]*\s*$", re.IGNORECASE)
+# "same in the main 20_1 build?" (found 2026-11-11, item R3: "I couldn't match that" after the failures of a ROOT6 build)
+_FOLLOW_UP_FLAVOUR = (r"^\s*(?:and|what\s+about|how\s+about|same\s+for|same\s+(?:in|on)|(?:is\s+(?:it|that)\s+)?the\s+same\s+(?:in|on)|and\s+what\s+about|and\s+for|also\s+for)\b[^?!]{0,30}?"
+                      r"\b{FLAVOURS}\b[^?!]{0,20}[?.!]*\s*$")
 _FOLLOW_UP_ARCH_ONLY_RE = re.compile(
     r"^\s*(?:only|just)?\s*(?:on\s+|for\s+)?(aarch64|arm64?|amd64|x86(?:_64)?|riscv64|el\d+|gcc\d+)\s*(?:only)?\s*[?.!]*\s*$",
     re.IGNORECASE)
@@ -15935,10 +15958,10 @@ def _resolve_short_follow_up(question: str, sid: str) -> str | None:
         named_series = _requested_release_series(previous)
         return f"why is workflow {_last_workflow_contexts[sid]} failing" + (f" in {named_series[0]}_{named_series[1]}" if named_series else "")
     if str(last.get("route", "")) in ("deterministic:test_log_changes", "deterministic:log_overview"):
-        in_flavour = re.fullmatch(rf"\s*(?:and\s+)?(?:any\s+)?(?:in\s+|for\s+|on\s+)(?:the\s+)?({_ALL_VARIANTS_RE})(?:\s+(?:ib|build|one))?\s*[?.!]*\s*", question, re.IGNORECASE)
+        in_flavour = re.fullmatch(rf"\s*(?:and\s+)?(?:any\s+)?(?:in\s+|for\s+|on\s+)(?:the\s+)?({_all_variants_re()})(?:\s+(?:ib|build|one))?\s*[?.!]*\s*", question, re.IGNORECASE)
         if in_flavour:
             # "hidden problems in the newest IB?" then "any in ASAN?" (found 2026-11-05: ASAN's result table)
-            flavour_name = _ALL_VARIANTS[in_flavour.group(1).lower()]
+            flavour_name = _all_variants()[in_flavour.group(1).lower()]
             driver = get_driver()
             try:
                 with driver.session() as session:
@@ -15969,16 +15992,16 @@ def _resolve_short_follow_up(question: str, sid: str) -> str | None:
     if re.fullmatch(r"\s*(?:and\s+)?(?:how\s+does\s+(?:it|that)\s+)?compared?\s+(?:with|to|against)\s+(?:the\s+)?(?:primary|default)(?:\s+(?:one|ib|build))?\s*[?.!]*\s*", question, re.IGNORECASE):
         # "what failed in PY314 latest?", "and in MULTIARCHS?" then this (found 2026-11-05: the whole IB's overview)
         flavour_in_answer = re.search(r"\bCMSSW_\d+_\d+_([A-Za-z0-9]+)_X_", last["answer"][:300])
-        if flavour_in_answer and flavour_in_answer.group(1).lower() in _ALL_VARIANTS:
+        if flavour_in_answer and flavour_in_answer.group(1).lower() in _all_variants():
             return f"compare {flavour_in_answer.group(1)} with the primary"
-    only_flavour = re.fullmatch(rf"\s*(?:only|just)\s+(?:in\s+|the\s+)?({_ALL_VARIANTS_RE})\s*[?.!]*\s*", question, re.IGNORECASE)
+    only_flavour = re.fullmatch(rf"\s*(?:only|just)\s+(?:in\s+|the\s+)?({_all_variants_re()})\s*[?.!]*\s*", question, re.IGNORECASE)
     if only_flavour:
         # "what failed in [tag]?" then "only ASAN" (found 2026-11-04: the LLM said no ASAN problems exist)
         tag_before = IB_TAG_RE.search(previous) or IB_TAG_RE.search(last["answer"])
         if tag_before:
             parts = re.match(r"(CMSSW_\d+_\d+)_(?:[A-Za-z0-9]+_)?X_(.+)$", tag_before.group(1))
             if parts:
-                return f"what is failing in {parts.group(1)}_{_ALL_VARIANTS[only_flavour.group(1).lower()]}_X_{parts.group(2)}"
+                return f"what is failing in {parts.group(1)}_{_all_variants()[only_flavour.group(1).lower()]}_X_{parts.group(2)}"
     if re.fullmatch(r"\s*(?:and\s+)?(?:which|what)\s+(?:ones?\s+)?(?:are|is)\s+new\s*[?.!]*\s*", question, re.IGNORECASE):
         # "what's failing in 13_0?" then "which ones are new?" (found 2026-11-04: the menu)
         tag_before = IB_TAG_RE.search(last["answer"][:400]) or IB_TAG_RE.search(previous)
@@ -16000,10 +16023,10 @@ def _resolve_short_follow_up(question: str, sid: str) -> str | None:
         tags_before = IB_TAG_RE.findall(last["answer"][:400])
         if tags_before:
             return f"known errors list for {tags_before[0]}"
-    flavour_follow_up = re.fullmatch(rf"\s*(?:and|what\s+about)\s+(?:in\s+|for\s+|the\s+)?({_ALL_VARIANTS_RE})\s*[?.!]*\s*", question, re.IGNORECASE)
+    flavour_follow_up = re.fullmatch(rf"\s*(?:and|what\s+about)\s+(?:in\s+|for\s+|the\s+)?({_all_variants_re()})\s*[?.!]*\s*", question, re.IGNORECASE)
     if flavour_follow_up and re.search(r"\bwhat\s+changed\b", previous, re.IGNORECASE):
         # "what changed in CLANG since yesterday?" then "and in ASAN?"
-        changed = _flavour_change_question(_ALL_VARIANTS[flavour_follow_up.group(1).lower()], None)
+        changed = _flavour_change_question(_all_variants()[flavour_follow_up.group(1).lower()], None)
         if changed:
             return changed
     series_after_workflow = _FOLLOW_UP_SERIES_RE.match(question)
@@ -16117,7 +16140,7 @@ def _resolve_short_follow_up(question: str, sid: str) -> str | None:
             base += " in the latest IB"
         return f"{base} in {wanted}"
     scope = _FOLLOW_UP_SCOPE_RE.match(question)
-    if scope and not _FOLLOW_UP_FLAVOUR_RE.match(question):
+    if scope and not _flavour_re(_FOLLOW_UP_FLAVOUR, _variant_names() + ("primary", "default", "main", "normal", "regular"), re.IGNORECASE).match(question):
         # "what is the latest IB?" then "what about el8?": the previous question for that
         # architecture (found 2026-11-03: a PR/Issue text search for "el8_amd64_gcc14").
         # Any architecture the previous question named is dropped, never combined.
@@ -16128,11 +16151,11 @@ def _resolve_short_follow_up(question: str, sid: str) -> str | None:
         if base:
             return f"{base} on {scope.group(1)}"
         return None
-    flavour = _FOLLOW_UP_FLAVOUR_RE.match(question)
+    flavour = _flavour_re(_FOLLOW_UP_FLAVOUR, _variant_names() + ("primary", "default", "main", "normal", "regular"), re.IGNORECASE).match(question)
     if flavour:
         wanted = flavour.group(1).upper()
         tag = IB_TAG_RE.search(previous)
-        named = [v for v in _VARIANT_NAMES if re.search(rf"\b{v}\b", IB_TAG_RE.sub(" ", previous), re.IGNORECASE)]
+        named = [v for v in _variant_names() if re.search(rf"\b{v}\b", IB_TAG_RE.sub(" ", previous), re.IGNORECASE)]
         if tag:
             parts = re.match(r"(CMSSW_\d+_\d+)_(?:([A-Z0-9]+)_)?X_(.+)$", tag.group(1))
             if not parts:
@@ -16221,10 +16244,13 @@ def _import_coverage_answer(question: str, sid: str) -> str | None:
 
 
 # ---------------------------------------------------------------- shifter phrasings (test pass of 2026-11-04)
-_ALL_VARIANTS = {v.lower(): v for v in (
-    "ASAN", "CLANG", "CPP23", "CUDART", "DBG", "DEVEL", "EVTGEN3", "G4ADEPT", "G4VECGEOM", "GEANT4", "HI", "HLT", "HeavyIon",
-    "MULTIARCHS", "MULTIARCHSV4", "NONLTO", "O2OTest", "PY314", "ROCK", "ROOT6", "ROOT640", "ROOT642", "TF", "UBSAN")}
-_ALL_VARIANTS_RE = "|".join(sorted((re.escape(v) for v in _ALL_VARIANTS.values()), key=len, reverse=True))
+def _all_variants() -> dict[str, str]:
+    """Every flavour that can be matched in any letter case, by its lower-case name."""
+    return {v.lower(): v for v in flavours.any_case()}
+
+
+def _all_variants_re() -> str:
+    return "|".join(sorted((re.escape(v) for v in flavours.any_case()), key=len, reverse=True))
 _IB_STATE_RE = re.compile(
     r"\b(?:state|status|health|condition)\s+of\s+(?:the\s+|our\s+)?(?:CMSSW_)?(?:\d+_\d+(?:_X)?\s+)?(?:ibs?|integration\s+builds?)\b|"
     r"\bhow\s+(?:are|is)\s+(?:the\s+)?(?:CMSSW_)?(?:\d+_\d+(?:_X)?\s+)?ibs?\b|"
@@ -16245,11 +16271,11 @@ def _cern_now() -> datetime:
 
 def _flavour_in(question: str) -> str | None:
     """A sub-IB flavour named as a word; case matters for the short ones, so "ok", "hi" and "tf" in prose don't count."""
-    for match in re.finditer(rf"(?<![A-Za-z0-9_])({_ALL_VARIANTS_RE})(?![A-Za-z0-9])", question, re.IGNORECASE):
+    for match in re.finditer(rf"(?<![A-Za-z0-9_])({_all_variants_re()})(?![A-Za-z0-9])", question, re.IGNORECASE):
         word = match.group(1)
         if len(word) <= 3 and word != word.upper():
             continue
-        return _ALL_VARIANTS[word.lower()]
+        return _all_variants()[word.lower()]
     return None
 
 
@@ -16914,14 +16940,14 @@ def _shift_question_rewrite(question: str) -> str | None:
     series = _requested_release_series(question)
     series_text = f"{series[0]}_{series[1]}" if series else None
     flavour = _flavour_in(question)
-    named_series_flavour = re.search(rf"\bCMSSW_(\d+)_(\d+)_({_ALL_VARIANTS_RE})\b", question, re.IGNORECASE)
+    named_series_flavour = re.search(rf"\bCMSSW_(\d+)_(\d+)_({_all_variants_re()})\b", question, re.IGNORECASE)
     if named_series_flavour:
-        flavour, series = _ALL_VARIANTS[named_series_flavour.group(3).lower()], (int(named_series_flavour.group(1)), int(named_series_flavour.group(2)))
+        flavour, series = _all_variants()[named_series_flavour.group(3).lower()], (int(named_series_flavour.group(1)), int(named_series_flavour.group(2)))
     if flavour and re.search(r"\bdiffers?\b[^?]*\bprimary\b", question, re.IGNORECASE):
         return f"compare primary and {flavour} in the latest IB"
-    versus = re.search(rf"\b({_ALL_VARIANTS_RE})\s+(?:vs\.?|versus)\s+({_ALL_VARIANTS_RE})\b", question, re.IGNORECASE)
+    versus = re.search(rf"\b({_all_variants_re()})\s+(?:vs\.?|versus)\s+({_all_variants_re()})\b", question, re.IGNORECASE)
     if versus:
-        return f"compare {_ALL_VARIANTS[versus.group(1).lower()]} and {_ALL_VARIANTS[versus.group(2).lower()]}"
+        return f"compare {_all_variants()[versus.group(1).lower()]} and {_all_variants()[versus.group(2).lower()]}"
     if flavour and re.search(r"\b(?:compare|diff\w*)\b[^?]*\b(?:last|latest|two)\b|\b(?:getting\s+)?(?:better|worse)\b", question, re.IGNORECASE) and not re.search(r"\bprimary\b", question, re.IGNORECASE):
         changed = _flavour_change_question(flavour, series)
         if changed:
@@ -16967,12 +16993,12 @@ def _shift_question_rewrite(question: str) -> str | None:
         return f"which architectures are built for {series_text}?"
     if re.search(r"\bhow\s+many\s+(?:release\s+)?(?:series|cycles|releases)\b", question, re.IGNORECASE):
         return "which release series are active?"
-    newest_flavour = re.search(rf"\b(?:which|what)\s+is\s+the\s+(?:newest|latest)\s+({_ALL_VARIANTS_RE})\s+(?:build|ib)\b", question, re.IGNORECASE)
+    newest_flavour = re.search(rf"\b(?:which|what)\s+is\s+the\s+(?:newest|latest)\s+({_all_variants_re()})\s+(?:build|ib)\b", question, re.IGNORECASE)
     if newest_flavour:
-        return f"when was the last {_ALL_VARIANTS[newest_flavour.group(1).lower()]} IB?"
-    flavour_change = re.search(rf"\bwhat\s+changed\s+in\s+(?:the\s+)?({_ALL_VARIANTS_RE})\b", question, re.IGNORECASE)
+        return f"when was the last {_all_variants()[newest_flavour.group(1).lower()]} IB?"
+    flavour_change = re.search(rf"\bwhat\s+changed\s+in\s+(?:the\s+)?({_all_variants_re()})\b", question, re.IGNORECASE)
     if flavour_change:
-        return _flavour_change_question(_ALL_VARIANTS[flavour_change.group(1).lower()], series)
+        return _flavour_change_question(_all_variants()[flavour_change.group(1).lower()], series)
     if re.search(r"\b(?:prs?|pull\s+requests?|issues?|github|clang)\b", question, re.IGNORECASE):
         return None
     tracked_by_people = re.match(r"\s*(?:does\s+)?(?:any\s*one|any\s*body|some\s*one|who(?:\s+is|'s)?)\s+(?:know\w*|work\w*|look\w*)\s+(?:about|on|at|of|into)\s+(?:the\s+)?(.+)", question, re.IGNORECASE)
@@ -17034,12 +17060,12 @@ def _shift_question_rewrite(question: str) -> str | None:
     bare_number = re.fullmatch(r"\s*(?:wf|workflow)\s*#?\s*(\d{1,6})\s*[?.!]*\s*", question, re.IGNORECASE)
     if bare_number:
         return f"where is workflow {bare_number.group(1)}.0 failing"
-    with_variant = re.fullmatch(rf"\s*(?:wf\s*|workflow\s*)?(\d{{1,6}}\.\d{{1,6}})\s+({_ALL_VARIANTS_RE})\s*[?.!]*\s*", question, re.IGNORECASE)
+    with_variant = re.fullmatch(rf"\s*(?:wf\s*|workflow\s*)?(\d{{1,6}}\.\d{{1,6}})\s+({_all_variants_re()})\s*[?.!]*\s*", question, re.IGNORECASE)
     if with_variant:
         return f"is workflow {with_variant.group(1)} failing in {with_variant.group(2)}"
-    flavour = re.search(rf"\b({_ALL_VARIANTS_RE})\s+(?:sub[\s-]*ib|ib|build|flavou?r)s?\s+(?:of|for|in|on)\s+(?:CMSSW_)?(\d{{1,2}})_(\d{{1,2}})\b", question, re.IGNORECASE)
+    flavour = re.search(rf"\b({_all_variants_re()})\s+(?:sub[\s-]*ib|ib|build|flavou?r)s?\s+(?:of|for|in|on)\s+(?:CMSSW_)?(\d{{1,2}})_(\d{{1,2}})\b", question, re.IGNORECASE)
     if flavour:
-        name = _ALL_VARIANTS[flavour.group(1).lower()]
+        name = _all_variants()[flavour.group(1).lower()]
         driver = get_driver()
         try:
             with driver.session() as session:
@@ -18428,7 +18454,7 @@ def _span_failure_count_answer(question: str) -> str | None:
     family = None if arch else _arch_family(question)
     series = _requested_release_series(question)
     prefix = f"CMSSW_{series[0]}_{series[1]}_" if series else "CMSSW_"
-    named = [v for v in re.findall(rf"\b({_ALL_VARIANTS_RE})\b", text) if v in _ALL_VARIANTS.values()]
+    named = [v for v in re.findall(rf"\b({_all_variants_re()})\b", text) if v in _all_variants().values()]
     if re.search(r"\bprimary\b", question, re.IGNORECASE):
         variant = "primary"
     elif len(set(named)) == 1:
@@ -18638,9 +18664,9 @@ def _most_common_failure_answer(question: str) -> str | None:
     series = _requested_release_series(question)
     latest = None if tag_match else _latest_ib_records(None, series)
     tag = tag_match.group(1) if tag_match else (latest[0]["tag"] if latest else None)
-    flavour = re.search(rf"\b({_ALL_VARIANTS_RE})\s+(?:sub[\s-]*)?(?:ib|build)\b", question, re.IGNORECASE)
+    flavour = re.search(rf"\b({_all_variants_re()})\s+(?:sub[\s-]*)?(?:ib|build)\b", question, re.IGNORECASE)
     if flavour and not tag_match and tag:
-        name = _ALL_VARIANTS[flavour.group(1).lower()]
+        name = _all_variants()[flavour.group(1).lower()]
         driver = get_driver()
         try:
             with driver.session() as session:
@@ -19415,12 +19441,12 @@ def _log_overview_question_answer(question: str) -> str | None:
                         "A newer build, or an architecture missing here, has no logs imported yet: unknown there, not clean.")
             if term:
                 needle = re.sub(r"[\s-]+", "-", term.group(1).lower()) if "free" in term.group(1).lower() or "overflow" in term.group(1).lower() else term.group(1).lower().rstrip("s")
-                variant = re.search(rf"\b({_ALL_VARIANTS_RE})\b", question, re.IGNORECASE)
+                variant = re.search(rf"\b({_all_variants_re()})\b", question, re.IGNORECASE)
                 rows = [dict(r) for r in session.run(
                     "MATCH (p:LogProblem) WHERE p.ib_tag STARTS WITH $p AND right(p.ib_tag, 15) >= $since AND toLower(p.summary) CONTAINS $needle "
                     "AND ($variant IS NULL OR p.ib_tag CONTAINS $variant) AND ($pkg IS NULL OR any(o IN p.owners WHERE o STARTS WITH $pkg)) "
                     "RETURN left(p.summary, 150) AS summary, p.owners[0] AS owner, size(p.owners) AS tests, p.ib_tag AS tag, p.arch AS arch ORDER BY tag DESC LIMIT 8",
-                    p=f"{head}_", since=_cutoff_stamp(7), needle=needle, variant=f"_{_ALL_VARIANTS[variant.group(1).lower()]}_X_" if variant else None, pkg=package.group(1) if package else None)]
+                    p=f"{head}_", since=_cutoff_stamp(7), needle=needle, variant=f"_{_all_variants()[variant.group(1).lower()]}_X_" if variant else None, pkg=package.group(1) if package else None)]
                 if not rows:
                     return f"No `{term.group(1)}` is recorded in the raw test logs of `{head}_X` from the last 7 days" + (f" in `{package.group(1)}`" if package else "") + ". That covers imported logs only."
                 return (f"`{term.group(1)}` in the raw test logs of `{head}_X`, last 7 days, newest first:\n"
@@ -20847,7 +20873,7 @@ def _workflow_step_answer(question: str, sid: str) -> str | None:
                 "MATCH (e:RelValException {workflow_id:$w}) WHERE e.step IS NOT NULL RETURN e.step AS step, count(*) AS n ORDER BY n DESC LIMIT 5", w=workflow)]
     finally:
         driver.close()
-    named = [v.upper() for v in _VARIANT_NAMES if re.search(rf"\b{v}\b", question, re.IGNORECASE)]
+    named = [v.upper() for v in _variant_names() if re.search(rf"\b{v}\b", question, re.IGNORECASE)]
     if named:
         # "what step does 141.008 fail at on ASAN?" listed every other build first (found 2026-11-05)
         rows = [row for row in rows if f"_{named[0]}_X_" in row["tag"]]
@@ -22309,7 +22335,7 @@ def _shift_direct_answer(question: str, sid: str) -> tuple[str, str] | None:
                     _last_workflow_contexts[sid] = top.group(1)
                     _last_failed_builds.pop(sid, None)
             return answer, f"deterministic:{route}"
-    glossary_flavours = re.fullmatch(rf"\s*what\s+(?:do|does)\s+(?:the\s+)?((?:{_ALL_VARIANTS_RE})(?:\s*(?:and|,)\s*(?:{_ALL_VARIANTS_RE}))*)\s+(?:sub[\s-]*)?(?:ibs?|builds?)?\s*(?:test|check|do|for)?\s*[?.!]*\s*",
+    glossary_flavours = re.fullmatch(rf"\s*what\s+(?:do|does)\s+(?:the\s+)?((?:{_all_variants_re()})(?:\s*(?:and|,)\s*(?:{_all_variants_re()}))*)\s+(?:sub[\s-]*)?(?:ibs?|builds?)?\s*(?:test|check|do|for)?\s*[?.!]*\s*",
                                      question, re.IGNORECASE)
     if glossary_flavours:
         answer = _ib_variant_glossary_answer(f"what does {glossary_flavours.group(1)} mean")

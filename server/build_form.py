@@ -4,12 +4,10 @@ from __future__ import annotations
 import difflib
 import re
 
+from server import flavours
 from server.question_form import MAX_QUESTION_CHARS, Reading
 
 DEFAULTS = {"subject": "all", "operation": "list", "change": None, "chosen": True, "tag": None, "release": None, "flavour": None, "arch": []}
-FLAVOURS = ("ASAN", "CLANG", "CPP23", "CUDART", "DBG", "DEVEL", "EVTGEN3", "G4ADEPT", "G4VECGEOM", "GEANT4", "HI", "HLT", "HeavyIon", "MULTIARCHS", "MULTIARCHSV4",
-            "NONLTO", "O2OTest", "PY314", "ROCK", "ROCM10", "ROOT6", "ROOT640", "ROOT642", "TF", "UBSAN")
-_WRITTEN_AS_IS = {"HI", "HLT", "TF", "ROCK", "GEANT4"}   # also ordinary words
 
 # the words of a plain question about what fails in a build; any other word may change what is asked
 _VOCABULARY = frozenset("""
@@ -52,22 +50,22 @@ def scope(question: str) -> dict | None:
     arch = [_ARCH_WORDS.get(a.lower(), a.lower()) for a in dict.fromkeys(_ARCH_RE.findall(rest))]
     rest = _ARCH_RE.sub(" ", rest)
     releases = list(dict.fromkeys(_RELEASE_RE.findall(rest)))
-    flavours = [f for f in FLAVOURS if re.search(rf"(?<![\w-]){f}(?![\w-])", rest, 0 if f in _WRITTEN_AS_IS else re.IGNORECASE)]
+    named = [f for f in flavours.names() if re.search(rf"(?<![\w-]){f}(?![\w-])", rest, 0 if flavours.is_word_like(f) else re.IGNORECASE)]
     kinds = [len([a for a in arch if re.match(p, a)]) for p in (r"(?:el|slc|fc|cc|cs)\d", r"(?:aarch64|riscv64|ppc64le|amd64)$", r"gcc\d")]
-    if len(releases) > 1 or len(flavours) > 1 or max(kinds) > 1:
+    if len(releases) > 1 or len(named) > 1 or max(kinds) > 1:
         return None
     if tags:
         release, flavour, _ = tags[0]
-        if releases and releases[0] != release or flavours and flavours[0].lower() != flavour.lower():
+        if releases and releases[0] != release or named and named[0].lower() != flavour.lower():
             return None
         return {"tag": TAG_RE.search(question).group(0), "release": release, "flavour": flavour or None, "arch": arch}
-    return {"tag": None, "release": releases[0] if releases else None, "flavour": flavours[0] if flavours else None, "arch": arch}
+    return {"tag": None, "release": releases[0] if releases else None, "flavour": named[0] if named else None, "arch": arch}
 
 
 def _without_scope(question: str) -> str:
     rest = _RELEASE_RE.sub(" ", _ARCH_RE.sub(" ", TAG_RE.sub(" ", question)))
-    for flavour in FLAVOURS:
-        rest = re.sub(rf"(?<![\w-]){flavour}(?![\w-])", " ", rest, flags=0 if flavour in _WRITTEN_AS_IS else re.IGNORECASE)
+    for flavour in flavours.names():
+        rest = re.sub(rf"(?<![\w-]){flavour}(?![\w-])", " ", rest, flags=0 if flavours.is_word_like(flavour) else re.IGNORECASE)
     return rest
 
 

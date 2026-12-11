@@ -6,7 +6,8 @@
   every hour at :30 cmsrepo    git update of cms-sw.github.io (data/ only) -> build_graph.py
                                (Jenkins summary-of-merged-prs pushes there about hourly;
                                ~25 changed files and 20-70 s per run, measured 2026-11-19)
-  00:30 and 12:30   exceptions cms-bot's es-cmssw-exceptions.py (through the cmssdt proxy,
+  00:30 and 12:30   exceptions git update of cms-bot -> ingest_ib_queues.py (config.map), then
+                               cms-bot's es-cmssw-exceptions.py (through the cmssdt proxy,
                                no password) -> build_graph.py --es-exceptions-json
                     docs       git update of cmssdt-wiki -> ingest_shifter_docs.py --reconcile
   04:00             github     the GitHub backup in /data/github (pushed by cmsbld), only when its
@@ -180,6 +181,11 @@ def export_is_usable(path: Path) -> bool:
 def job_exceptions() -> str:
     cmsbot = SOURCES / "cms-bot"
     git_update(cmsbot, CMSBOT_URL, shallow=True)
+    try:
+        run([PY, "ingestion/ingest_ib_queues.py", "--config-map", cmsbot / "config.map"], 600)
+        queues = "config.map ok"
+    except StepFailed as exc:
+        queues = f"config.map not imported ({exc})"   # the exceptions export still runs
     out_dir = SOURCES / "exceptions"
     out_dir.mkdir(parents=True, exist_ok=True)
     final = out_dir / f"exceptions-{dt.date.today()}.json"
@@ -195,7 +201,7 @@ def job_exceptions() -> str:
     for old in out_dir.glob("exceptions-*.json"):
         if old != final:
             old.unlink()
-    return f"{final.name}, {final.stat().st_size // 1024} KB"
+    return f"{final.name}, {final.stat().st_size // 1024} KB, {queues}"
 
 
 def job_docs() -> str:
