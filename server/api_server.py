@@ -57,7 +57,7 @@ from server import test_log_ingest  # noqa: E402
 from graph.analytics import _github_data_reach, default_ib, neighbour_build, newest_complete_primary, partial_builds, pr_files, pr_origin, relval_counts  # noqa: E402
 from graph.github_reader import read_github_item, read_pr_changes  # noqa: E402
 from graph.tools import _run_query  # noqa: E402
-from server import answer_stats, build_answers, build_form, cause_pipeline, flavours, github_ask, investigation, model_breaker, question_answers, question_form  # noqa: E402
+from server import answer_stats, build_answers, build_form, cause_pipeline, flavours, github_ask, investigation, item_form, model_breaker, question_answers, question_form  # noqa: E402
 # the investigation skips DEFAULT_MODEL for a while after it failed several times in a row
 _investigation_breaker = model_breaker.Breaker("AI investigation")
 # DEFAULT_MODEL's first investigation step slower than this: REVIEW_MODEL does the rest of that investigation
@@ -22624,8 +22624,11 @@ def _log_silent_form(req: ChatRequest, response: "ChatResponse") -> None:
     try:
         started = time.monotonic()
         built = build_form.read(req.question)
+        item = item_form.read(req.question)
         if built.kind == "form" and build_form.names_build(req.question):
             reading, text = built, (build_answers.answer(built.form) or ("",))[0]
+        elif item.kind == "form":   # only logged: how the question was read
+            reading, text = question_form.Reading("form", form={"form": "item", **item.form}), "Understood as: " + item_form.describe(item.form)
         else:
             reading = _read_form(req.question)
             if reading.kind == "other":
