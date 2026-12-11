@@ -30,21 +30,34 @@ class BreakerTests(unittest.TestCase):
 
 
 class QuickCallsCountTests(unittest.TestCase):
-    def test_late_quick_calls_pause_the_investigation_model(self):
+    """Quick GLM calls count for the investigation as it would see them: slow past its first-reply limit or failed."""
+
+    def run_calls(self, glm_seconds, glm_reply="reply", first_reply_s=10):
         import time
         from server import api_server as a
         a._investigation_breaker.reset()
+        self.addCleanup(a._investigation_breaker.reset)
 
         def call(model):
             if model == a.DEFAULT_MODEL:
-                time.sleep(0.3)
+                time.sleep(glm_seconds)
+                return glm_reply
             return "reply"
-        with patch.object(a, "_QUICK_CHECK_GRACE_S", 0.05), patch.object(a, "REVIEW_MODEL", "oss"), patch.object(a, "DEFAULT_MODEL", "glm"):
+        with patch.object(a, "_QUICK_CHECK_GRACE_S", 0.05), patch.object(a, "REVIEW_MODEL", "oss"), patch.object(a, "DEFAULT_MODEL", "glm"), \
+                patch.object(a, "INVESTIGATION_FIRST_REPLY_S", first_reply_s):
             for _ in range(model_breaker.MAX_FAILURES):
                 self.assertEqual(a._preferred_in_time("test", call), "reply")
-            self.assertEqual(a._investigation_breaker.choose("glm", "oss"), "oss")
-        a._investigation_breaker.reset()
+            time.sleep(glm_seconds + 0.2)   # the late GLM calls finish and are counted
+            return a._investigation_breaker.choose("glm", "oss")
 
+    def test_late_for_the_check_but_in_time_for_an_investigation_does_not_pause(self):
+        self.assertEqual(self.run_calls(0.3), "glm")
+
+    def test_too_slow_for_an_investigation_pauses(self):
+        self.assertEqual(self.run_calls(0.3, first_reply_s=0.1), "oss")
+
+    def test_failed_calls_pause(self):
+        self.assertEqual(self.run_calls(0.0, glm_reply=None), "oss")
 
 
 class FirstReplyTests(unittest.TestCase):

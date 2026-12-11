@@ -22841,6 +22841,9 @@ def _preferred_in_time(what: str, call):
     first = _QUICK_CHECK_POOL.submit(answer_stats.in_context(safe), DEFAULT_MODEL)
     second = _QUICK_CHECK_POOL.submit(answer_stats.in_context(safe), REVIEW_MODEL)
     first.add_done_callback(lambda future: _note_speed(started, future))
+    # counted for the investigation as it would see it: an answer within its first-reply limit, not within this check's grace
+    first.add_done_callback(lambda future: _investigation_breaker.record(
+        DEFAULT_MODEL, DEFAULT_MODEL, future.result() is not None and _time.monotonic() - started <= INVESTIGATION_FIRST_REPLY_S))
     _wait_futures([first, second], return_when=FIRST_COMPLETED)
     if not first.done():
         # REVIEW_MODEL is done: a usable reading gets DEFAULT_MODEL only the grace, an unusable one leaves DEFAULT_MODEL its own limit
@@ -22850,8 +22853,6 @@ def _preferred_in_time(what: str, call):
         chosen, result = DEFAULT_MODEL, first.result()
     else:
         chosen, result = REVIEW_MODEL, second.result()
-    if first.done() or second.result() is not None:   # a late or failed quick call also pauses DEFAULT_MODEL for the investigation
-        _investigation_breaker.record(DEFAULT_MODEL, DEFAULT_MODEL, chosen == DEFAULT_MODEL)
     print(f"{what}: {chosen if result is not None else 'no model'} decided in {_time.monotonic() - started:.1f} s"
           f"{'' if first.done() else f' ({DEFAULT_MODEL} not in time)'}")
     return result
