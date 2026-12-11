@@ -1,0 +1,8 @@
+# How a dead-end answer starts, and what kind it is (server/cant_answer.py); a start can't contain ':'.
+# none = nothing in the imported data matches, busy = it took too long, menu = keep the answer and its choices, add the link
+No imported local evidence is available: none
+I couldn't find evidence specific to this question: none
+This is taking longer than usual to look up right now: busy
+This question needs more time than the chat allows: busy
+I couldn't match that to a specific local answer: menu
+I couldn't answer this reliably: menu

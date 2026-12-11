@@ -57,7 +57,7 @@ from server import test_log_ingest  # noqa: E402
 from graph.analytics import _github_data_reach, default_ib, neighbour_build, newest_complete_primary, partial_builds, pr_files, pr_origin, relval_counts  # noqa: E402
 from graph.github_reader import read_github_item, read_pr_changes  # noqa: E402
 from graph.tools import _run_query  # noqa: E402
-from server import answer_stats, build_answers, build_form, cause_pipeline, flavours, github_ask, investigation, item_form, model_breaker, question_answers, question_form  # noqa: E402
+from server import answer_stats, build_answers, build_form, cant_answer, cause_pipeline, flavours, github_ask, investigation, item_form, model_breaker, question_answers, question_form  # noqa: E402
 # the investigation skips DEFAULT_MODEL for a while after it failed several times in a row
 _investigation_breaker = model_breaker.Breaker("AI investigation")
 # DEFAULT_MODEL's first investigation step slower than this: REVIEW_MODEL does the rest of that investigation
@@ -22510,12 +22510,13 @@ def chat(req: ChatRequest):
         return box["response"]
     print(f"WARNING: chat answer took over {ANSWER_TIME_LIMIT_S:.0f} s, stopped waiting: {req.question[:120]!r}")
     if so_far:
-        return _with_suggestions(so_far[0])
-    return ChatResponse(
+        return _with_suggestions(_without_dead_end(so_far[0]) if cant_answer.ENABLED else so_far[0])
+    timeout = ChatResponse(
         answer=(f"This question needs more time than the chat allows ({ANSWER_TIME_LIMIT_S:.0f} s), so I stopped. "
                 "Please ask a narrower question, e.g. name the issue, PR or workflow number directly."),
         session_id=req.session_id or str(uuid.uuid4()), route="timeout", citations=[], github_matches=None,
         actions=_CAPABILITY_ACTIONS)
+    return _without_dead_end(timeout) if cant_answer.ENABLED else timeout
 
 
 # Plain build questions, and PR and issue questions, read into a form first: off, silent (only logged next to the current answer) or on
@@ -22674,6 +22675,8 @@ def _chat_within_limit(req: ChatRequest) -> "ChatResponse":
                 threading.Thread(target=_log_silent_form, args=(req, response), daemon=True).start()
         if req.session_id:
             _keep_investigation_facts(req.session_id, response)
+        if cant_answer.ENABLED and isinstance(response, ChatResponse):
+            response = _without_dead_end(response)
         if getattr(response, "session_id", None):
             _used_now(response.session_id)
         print(f"answer stats: {getattr(response, 'route', '?')}, {time.monotonic() - started:.1f} s, {answer_stats.summary(stats)}")
@@ -22692,6 +22695,16 @@ def _chat_within_limit(req: ChatRequest) -> "ChatResponse":
                 _erase_chat(req.session_id)
             except Exception as exc:
                 print(f"WARNING: could not clear persisted chat: {exc}")
+
+
+def _without_dead_end(response: ChatResponse) -> ChatResponse:
+    """A dead end is shown as "I can't answer that yet" with the dashboard link (server/cant_answer.py); the stored turn keeps what was found."""
+    try:
+        text = cant_answer.reply(response.answer, bool(response.actions))
+    except Exception as exc:
+        print(f"WARNING: dead-end reply failed: {exc}")
+        return response
+    return response.model_copy(update={"answer": text}) if text else response
 
 
 def _keep_investigation_facts(sid: str, response: "ChatResponse") -> None:
@@ -24292,10 +24305,11 @@ def _link_feedback(session, feedback_id: str, session_id: str, answer: str) -> N
     try:
         session.run(
             "MATCH (feedback:UserFeedback {feedback_id:$feedback_id}) SET feedback.session_id = $sid "
-            "WITH feedback MATCH (:ChatSession {session_id:$sid})-[:HAS_TURN]->(turn:ChatTurn {role:'assistant'}) WHERE turn.content = $answer "
+            "WITH feedback MATCH (:ChatSession {session_id:$sid})-[:HAS_TURN]->(turn:ChatTurn {role:'assistant'}) WHERE turn.content = $answer OR $replaced "
             "WITH feedback, turn ORDER BY turn.turn_order DESC LIMIT 1 "
             "SET feedback.route = turn.route CREATE (feedback)-[:ON_TURN]->(turn)",
-            feedback_id=feedback_id, sid=session_id, answer=answer)
+            # a replaced dead end is stored as it was: the newest answer
+            feedback_id=feedback_id, sid=session_id, answer=answer, replaced=cant_answer.is_reply(answer))
     except Exception as exc:
         print(f"WARNING: feedback {feedback_id} not linked to its answer: {exc}")
 
