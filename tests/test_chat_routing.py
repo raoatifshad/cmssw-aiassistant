@@ -5674,3 +5674,71 @@ class WorkflowHistoryLineTests(unittest.TestCase):
                              "\nHistory since our data starts (2026-10-26), all IBs and architectures: **DAS error in all 755 records**.")
             self.assertEqual(a._history_line({"total_appearances": 137, "failed_appearances": 75, "das_error_appearances": 2, "known_error_appearances": 3}),
                              "\nHistory since our data starts (2026-10-26), all IBs and architectures: failed in **75 of 137** records, DAS error in **2**, known error in 3.")
+
+
+class SearchStatusTests(unittest.TestCase):
+    """A search that didn't run, failed or timed out is said, never shown as "no results"."""
+
+    def setUp(self):
+        from server import api_server as a
+        self.a = a
+        a._last_workflow_contexts["s-status"] = "38551.85"
+        a._failed_relval_contexts.pop("s-status", None)
+
+    def tearDown(self):
+        self.a._last_workflow_contexts.pop("s-status", None)
+
+    def test_open_issue_first_then_the_pr(self):
+        a = self.a
+        with patch.object(a, "_pr_evidence_answer", return_value=("PR evidence matching `38551.85`:\n- **cmssw #52278** (merged 2026-12-02, not open)", [])), \
+                patch.object(a, "_open_issue_answer", return_value="Open CMSSW Issues ...\n- **#52642** RelVal `38551.85` failing"):
+            text, _ = a._pr_and_issue_evidence_answer("is there any PR or issue open?", "s-status")
+        self.assertLess(text.index("#52642"), text.index("#52278"))
+
+    def test_a_skipped_issue_search_is_said(self):
+        a = self.a
+        with patch.object(a, "_pr_evidence_answer", return_value=("PR evidence ...", [])), patch.object(a, "_open_issue_answer", return_value=None):
+            text, _ = a._pr_and_issue_evidence_answer("is there any PR or issue open?", "s-status")
+        self.assertIn("Open issues: not searched", text)
+
+    def test_a_failed_or_slow_search_is_never_a_none(self):
+        a = self.a
+        import time as _t
+        with patch.object(a, "_pr_evidence_answer", side_effect=lambda *x: _t.sleep(0.5) or ("late", [])), \
+                patch.object(a, "_open_issue_answer", side_effect=RuntimeError("db down")), patch.object(a, "EVIDENCE_SEARCH_LIMIT_S", 0.1):
+            text, _ = a._pr_and_issue_evidence_answer("is there any PR or issue open?", "s-status")
+        self.assertIn("PRs: the search took over", text)
+        self.assertIn("Open issues: the search failed", text)
+
+    def test_both_searches_get_the_same_workflow(self):
+        a = self.a
+        seen = []
+        with patch.object(a, "_pr_evidence_answer", side_effect=lambda q, w: seen.append(("pr", w))), \
+                patch.object(a, "_open_issue_answer", side_effect=lambda q, ctx, w: seen.append(("issue", w))):
+            a._pr_and_issue_evidence_answer("is there any PR or issue open?", "s-status")
+        self.assertEqual(sorted(seen), [("issue", "38551.85"), ("pr", "38551.85")])
+
+    def test_an_unrelated_follow_up_does_not_search_the_old_workflow(self):
+        a = self.a
+        searched = {}
+
+        class Session:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def run(self, query, terms, limit):
+                searched["terms"] = [t["term"] for t in terms]
+                return []
+
+        class Driver:
+            def session(self):
+                return Session()
+
+            def close(self):
+                pass
+        with patch.object(a, "get_driver", return_value=Driver()), patch.object(a, "_github_export_note", return_value="x"):
+            a._open_issue_answer("is there an open issue about FileInPath?", None, "38551.85")
+        self.assertNotIn("38551.85", searched["terms"])

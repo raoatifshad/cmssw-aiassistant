@@ -3905,16 +3905,55 @@ def _pr_and_issue_evidence_answer(question: str, session_id: str) -> tuple[str, 
     has no IB tag and matches no relval-failure-specific phrasing, but
     "relval" outranks "pr_evidence" in RequestPlanner's static priority
     whenever a question mentions both a workflow and PR/Issue evidence."""
-    pr_result = _pr_evidence_answer(question, _last_workflow_contexts.get(session_id))
-    issue_answer = _open_issue_answer(question, _failed_relval_contexts.get(session_id), _last_workflow_contexts.get(session_id))
-    if pr_result and issue_answer:
-        pr_answer, prs = pr_result
-        return f"{pr_answer}\n\n{issue_answer}", prs
-    if pr_result:
-        return pr_result
-    if issue_answer:
-        return issue_answer, []
-    return None
+    workflow = _turn_workflow(question, session_id)   # one lookup, shared by both searches
+    searches = {"PR": lambda: _pr_evidence_answer(question, workflow),
+                "open issue": lambda: _open_issue_answer(question, _failed_relval_contexts.get(session_id), workflow)}
+    found = _run_searches(searches, EVIDENCE_SEARCH_LIMIT_S)
+    pr_result, issue_answer = found["PR"].result, found["open issue"].result
+    asks_issue = bool(re.search(r"\bissues?\b", question, re.IGNORECASE))
+    notes = [s.note for name, s in found.items() if s.status in ("failed", "timeout") or (name == "open issue" and asks_issue and s.status == "skipped")]
+    parts = [issue_answer, pr_result[0] if pr_result else None]   # open issues first: an existing report matters most
+    if not any(parts):
+        return ("\n".join(notes), []) if any(s.status in ("failed", "timeout") for s in found.values()) else None
+    return "\n\n".join([p for p in parts if p] + ([("\n".join(notes))] if notes else [])), pr_result[1] if pr_result else []
+
+
+EVIDENCE_SEARCH_LIMIT_S = float(os.environ.get("EVIDENCE_SEARCH_LIMIT_S") or 25)
+_SEARCH_POOL = ThreadPoolExecutor(max_workers=8, thread_name_prefix="evidence-search")
+
+
+class _Search:
+    """One search's outcome: ran (with a result or none), skipped (nothing to search for), failed or timeout."""
+    def __init__(self, name: str, status: str, result=None):
+        self.status, self.result = status, result
+        label = name[0].upper() + name[1:] + "s"
+        self.note = {"skipped": f"_{label}: not searched, the question names nothing to search for._",
+                     "failed": f"_{label}: the search failed, so this is not a \"none\"._",
+                     "timeout": f"_{label}: the search took over {EVIDENCE_SEARCH_LIMIT_S:g} s and was stopped, so this is not a \"none\"._"}.get(status)
+
+
+def _run_searches(searches: dict, limit_s: float) -> dict[str, _Search]:
+    """The searches at the same time, each reported as ran / skipped / failed / timeout. A search that returns None
+    without searching (no terms) counts as skipped: the callers here return None only then or when nothing matched."""
+    futures = {name: _SEARCH_POOL.submit(answer_stats.in_context(fn)) for name, fn in searches.items()}
+    _wait_futures(list(futures.values()), timeout=limit_s)
+    out = {}
+    for name, future in futures.items():
+        if not future.done():
+            print(f"WARNING: {name} search took over {limit_s:.0f} s, answered without it")
+            out[name] = _Search(name, "timeout")
+        elif future.exception():
+            print(f"WARNING: {name} search failed: {future.exception()}")
+            out[name] = _Search(name, "failed")
+        else:
+            out[name] = _Search(name, "ran" if future.result() else "skipped", future.result())
+    return out
+
+
+def _turn_workflow(question: str, session_id: str) -> str | None:
+    """The workflow this turn is about: named in the question, else the one the conversation is about."""
+    named = re.search(r"(?<![\w.])(\d{1,8}\.\d{1,7})(?![\w]|\.\d)", question)
+    return named.group(1) if named else _last_workflow_contexts.get(session_id)
 
 
 def _safe_merge_time_note(tag: str) -> str | None:
