@@ -3897,7 +3897,7 @@ def _pr_and_issue_evidence_answer(question: str, session_id: str) -> tuple[str, 
     "relval" outranks "pr_evidence" in RequestPlanner's static priority
     whenever a question mentions both a workflow and PR/Issue evidence."""
     pr_result = _pr_evidence_answer(question, _last_workflow_contexts.get(session_id))
-    issue_answer = _open_issue_answer(question, _failed_relval_contexts.get(session_id))
+    issue_answer = _open_issue_answer(question, _failed_relval_contexts.get(session_id), _last_workflow_contexts.get(session_id))
     if pr_result and issue_answer:
         pr_answer, prs = pr_result
         return f"{pr_answer}\n\n{issue_answer}", prs
@@ -4023,7 +4023,7 @@ def _issue_search_term(term: str) -> dict:
     return {"term": term, "re": None}
 
 
-def _open_issue_answer(question: str, relval_context: dict[str, str | None] | None) -> str | None:
+def _open_issue_answer(question: str, relval_context: dict[str, str | None] | None, workflow: str | None = None) -> str | None:
     """Find open Issues using concrete query terms or the active failed-RelVal context.
     Always scoped to state='open' Issues by the query below (that's fixed, not a
     function of phrasing) -- previously also required the literal word "open"/
@@ -4059,6 +4059,8 @@ def _open_issue_answer(question: str, relval_context: dict[str, str | None] | No
                 if term != relval_context["tag"] and term.lower() not in {"relval", "relvals", "wf", "workflow"}
             ] + failure_terms
         ))
+    if not terms and workflow:
+        terms = [workflow]   # "is there any issue open?" right after a question about that workflow
     if not terms:
         # Defer (None), don't dead-end with a prompt -- matches _pr_evidence_answer's
         # sibling behavior when it has nothing to search either. Found live,

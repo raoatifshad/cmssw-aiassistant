@@ -5623,3 +5623,34 @@ class IbComparisonAnswerTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+class OpenIssueForWorkflowContextTests(unittest.TestCase):
+    """ "is there any PR or issue open?" right after a workflow question searches the Issues for that workflow too."""
+
+    def test_issue_search_uses_the_workflow_of_the_previous_question(self):
+        from server import api_server as a
+        searched = {}
+
+        class Session:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def run(self, query, terms, limit):
+                searched["terms"] = [t["term"] for t in terms]
+                return [{"number": 52642, "title": "RelVal `38551.85` failing with `Das Error` both on ARM/x86-64", "state": "open", "matched_terms": ["38551.85"]}]
+
+        class Driver:
+            def session(self):
+                return Session()
+
+            def close(self):
+                pass
+
+        with patch.object(a, "get_driver", return_value=Driver()), patch.object(a, "_github_export_note", return_value="x"):
+            answer = a._open_issue_answer("is there any PR or issue open?", None, "38551.85")
+        self.assertEqual(searched["terms"], ["38551.85"])
+        self.assertIn("52642", answer)
+        self.assertIsNone(a._open_issue_answer("is there any PR or issue open?", None))
