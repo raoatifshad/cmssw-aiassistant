@@ -3956,7 +3956,7 @@ def _run_searches(searches: dict, limit_s: float) -> dict[str, _Search]:
 # its own item: another workflow, an issue or PR number, a package ("FWCore/Framework", not "PR/issue")
 _OWN_ITEM_RE = re.compile(r"(?<![\w.])\d{1,8}\.\d{1,7}(?![\w]|\.\d)|#\d{3,6}\b|\b(?i:pr|issue)\s*#?\d{3,6}\b|\b[A-Z][A-Za-z0-9]*[a-z]\w*/[A-Z]\w*[a-z]\w*")
 # pointing back at what was said: "is it failing there too?", "and in ASAN?"
-_POINTS_BACK_TO_RE = re.compile(r"^\W*(?:and|what\s+about|how\s+about)\b|\b(?:it|its|it's|this|that|them|they|there|too|also|same)\b", re.IGNORECASE)
+_POINTS_BACK_TO_RE = re.compile(r"^\W*(?:and|what\s+about|how\s+about)\b|\b(?:it|its|it's|this|them|they|too|also|same)\b", re.IGNORECASE)
 # a scope of its own makes a question without a reference back a new topic
 _OWN_SCOPE_RE = re.compile(r"\b(?:latest|newest|today|yesterday|ibs?|builds?|releases?|flavou?rs?|architectures?|relvals|unit\s+tests)\b"
                            r"|(?<![\w.])\d{1,2}_\d{1,2}\b", re.IGNORECASE)

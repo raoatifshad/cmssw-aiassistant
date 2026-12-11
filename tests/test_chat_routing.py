@@ -5798,6 +5798,10 @@ class RejectedAnswerKeepsWorkflowTests(unittest.TestCase):
         self.assertEqual(a._conversation_workflow("is it failing in the latest IB too?", "s-scope"), "1.0")
         self.assertEqual(a._conversation_workflow("and in ASAN?", "s-scope"), "1.0")
         self.assertIsNone(a._conversation_workflow("any open issue about FWCore/Framework?", "s-scope"))
+        for new_topic in ("are there any new failures in the latest IB?", "is there a problem in the latest IB?",
+                          "is there anything failing in ASAN?", "what failed in the latest IB that is new?"):
+            self.assertIsNone(a._conversation_workflow(new_topic, "s-scope"), new_topic)
+        self.assertEqual(a._conversation_workflow("is it failing there too?", "s-scope"), "1.0")
         self.assertIsNone(a._conversation_workflow("why does 539.0 fail?", "s-scope"))
         self.assertFalse(a._names_workflow("workflow 11.0 and 1.01", "1.0"))
         self.assertTrue(a._names_workflow("see `1.0` here", "1.0"))
