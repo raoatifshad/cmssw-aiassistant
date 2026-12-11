@@ -5667,9 +5667,10 @@ class WorkflowWhyNamesOpenIssueTests(unittest.TestCase):
         with patch.object(a, "_run_query", side_effect=run):
             self.assertEqual([r["number"] for r in a._open_issues_naming_workflow("38551.85", limit=5)], [52642, 49999, 49995])
         texts.clear()
-        texts.update({1: "Other: release v1.0.3 is out", 2: "Other: 25.0% slower", 3: "DAS: workflow 1.0 fails", 4: "Other: a 1.0 GeV cut"})
+        texts.update({1: "Other: release v1.0.3 is out", 2: "Other: 25.0% slower", 3: "DAS: workflow 1.0 fails", 4: "Other: a 1.0 GeV cut",
+                      5: "ROOT 1.0 release", 6: "RelVal 1.0_ProdMinBias fails: log in 1.0_ProdMinBias/step1.log"})
         with patch.object(a, "_run_query", side_effect=run):
-            self.assertEqual([r["number"] for r in a._open_issues_naming_workflow("1.0")], [3])
+            self.assertEqual([r["number"] for r in a._open_issues_naming_workflow("1.0")], [6, 3])
             self.assertEqual(a._open_issues_naming_workflow("25.0"), [])
 
 class WorkflowHistoryLineTests(unittest.TestCase):
