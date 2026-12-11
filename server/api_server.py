@@ -57,7 +57,9 @@ from server import test_log_ingest  # noqa: E402
 from graph.analytics import _github_data_reach, default_ib, neighbour_build, newest_complete_primary, partial_builds, pr_files, pr_origin, relval_counts  # noqa: E402
 from graph.github_reader import read_github_item, read_pr_changes  # noqa: E402
 from graph.tools import _run_query  # noqa: E402
-from server import answer_stats, build_answers, build_form, cause_pipeline, flavours, github_ask, investigation, question_answers, question_form  # noqa: E402
+from server import answer_stats, build_answers, build_form, cause_pipeline, flavours, github_ask, investigation, model_breaker, question_answers, question_form  # noqa: E402
+# the investigation skips DEFAULT_MODEL for a while after it failed several times in a row
+_investigation_breaker = model_breaker.Breaker("AI investigation")
 from server.agent import (  # noqa: E402
     ANSWER_DEADLINE,
     seconds_left,
@@ -9902,14 +9904,18 @@ def _run_llm_investigation(
                 result = result_text
             evidence.append({"tool": name, "arguments": args, "result": result})
 
+        model = _investigation_breaker.choose(DEFAULT_MODEL, REVIEW_MODEL)
         session = KGChatSession(
             openai_client=_llm_client,
-            model=DEFAULT_MODEL,
+            model=model,
             tools_registry=TOOLS,
             system_prompt=f"{SYSTEM_PROMPT}\n\n{_current_date_note()}",
             on_tool_call=_collect,
         )
         answer = session.ask(question)
+        _investigation_breaker.record(DEFAULT_MODEL, model, not answer.startswith("API error"))
+        if model != DEFAULT_MODEL:
+            print(f"AI investigation by {model} ({DEFAULT_MODEL} paused)")
 
         if answer.startswith("API error"):
             print(f"WARNING: LLM investigation API error: {answer}")
