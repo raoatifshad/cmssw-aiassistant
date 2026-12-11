@@ -117,15 +117,15 @@ def any_case(leave_out: frozenset = frozenset()) -> tuple[str, ...]:
 _CONTEXT_AFTER_RE = re.compile(r"\s+(?:sub[\s-]*)?(?:ibs?|builds?|flavou?rs?|variants?|sub[\s-]*ibs?)\b", re.IGNORECASE)
 _CONTEXT_BEFORE_RE = re.compile(r"\b(?:flavou?rs?|variants?)\s+$", re.IGNORECASE)
 _IN_AT_END_RE = re.compile(r"\b(?:in|for|on)\s+(?:the\s+)?$", re.IGNORECASE)
-_PRIMARY_RE = re.compile(r"\b(?:than|vs\.?|versus|compared\s+(?:to|with)|and)\s+(?:the\s+)?(?:primary|default|main)\b", re.IGNORECASE)
-_RELEASE_BEFORE_RE = re.compile(r"(?<![\w.])(?:CMSSW_)?\d{1,2}_\d{1,2}[\s_]+$", re.IGNORECASE)
+# right after the name: "clang and the primary", "clang have more failures than the primary"
+_PRIMARY_AFTER_RE = re.compile(r"\s+(?:(?:and|vs\.?|versus)\s+(?:the\s+)?primary\b|(?:[a-z]+\s+){0,4}?(?:than|compared\s+(?:to|with))\s+(?:the\s+)?primary\b)", re.IGNORECASE)
 
 
 def _flavour_context(text: str, start: int, end: int) -> bool:
-    """IB/build/flavour next to the name, a release before it ("20_1 rock"), "in <name>" ending the question, or a comparison with the primary IB."""
+    """IB/build/flavour next to the name, "in <name>" ending the question, or a comparison with the primary IB right after it."""
     return bool(_CONTEXT_AFTER_RE.match(text, end) or _CONTEXT_BEFORE_RE.search(text[:start])
                 or _IN_AT_END_RE.search(text[:start]) and re.fullmatch(r"\s*[?.!]*\s*", text[end:])
-                or _PRIMARY_RE.search(text) or _RELEASE_BEFORE_RE.search(text[:start]))
+                or _PRIMARY_AFTER_RE.match(text, end))
 
 
 def mentioned(text: str) -> list[str]:
