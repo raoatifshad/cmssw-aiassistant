@@ -12662,7 +12662,11 @@ def _basic_term_answer(question: str) -> str | None:
 def _ib_variant_glossary_answer(question: str) -> str | None:
     if not _IB_VARIANT_QUESTION_RE.search(question):
         return None
-    named = [v for v in _glossary_names() if re.search(rf"(?<![A-Za-z0-9]){v}(?![A-Za-z0-9])", question)]
+    named = [v for v in flavours.mentioned(question) if v in _glossary_names()]
+    bare = re.fullmatch(r"\s*what(?:'s|\s+is|\s+does)\s+(?:an?\s+|the\s+)?([A-Za-z][A-Za-z0-9]+)(?:\s+(?:sub[\s-]*)?(?:ib|build|flavou?r))?"
+                        r"(?:\s+(?:mean|stand\s+for))?\s*\??\s*", question, re.IGNORECASE)
+    if not named and bare and flavours.canonical(bare.group(1)) in _glossary_names():
+        named = [flavours.canonical(bare.group(1))]  # "what is clang?": nothing else in the question
     asks_sub_ib = re.search(r"\bsub[\s-]*ibs?\b|\b(?:ib\s+)?(?:variants?|flavou?rs?)\b", question, re.IGNORECASE)
     if not named and not asks_sub_ib:
         return None
@@ -13270,22 +13274,23 @@ def _with_variant_ib_context(question: str) -> str:
         if tag:
             return f"{question} {tag}"
     match = re.search(
-        r"(?<![A-Za-z0-9])(" + "|".join(_glossary_names()) + r")(?![A-Za-z0-9])"
+        r"(?<![A-Za-z0-9])(" + flavours.pattern(_glossary_names()) + r")(?![A-Za-z0-9])"
         r"(?i:\s+(?:sub[\s-]*)?(?:ibs?|builds?|variant|flavou?r|latest|newest)|\b[^?!]{0,30}\b(?:latest|newest)\s+(?:build|ib|release)\b)",
         question,
     ) or re.search(
         # "MULTIARCHSV4 latest relval failures" answered for the primary IB, "NONLTO warnings in the
         # latest build?" dead-ended (found 2026-11-04)
-        r"(?i:\b(?:latest|newest)\s+)(" + "|".join(_glossary_names()) + r")(?![A-Za-z0-9])",
+        r"(?i:\b(?:latest|newest)\s+)(" + flavours.pattern(_glossary_names()) + r")(?![A-Za-z0-9])",
         question,
     ) or (not re.search(r"(?<![\d.])\d{1,8}\.\d{1,7}(?![\d.])", question) and re.search(
         # "how many unit tests failed in ASAN?" (found 2026-11-03: every variant was listed);
         # not "is 539.0 failing only in ASAN?" -- that is about the workflow, everywhere
-        r"(?i:\b(?:in|for|on)\s+(?:the\s+)?)(" + "|".join(_glossary_names()) + r")"
+        r"(?i:\b(?:in|for|on)\s+(?:the\s+)?)(" + flavours.pattern(_glossary_names()) + r")"
         r"(?![A-Za-z0-9_])\s*[?.!]*\s*$",
         question,
     ))
-    if not match:
+    flavour = flavours.canonical(match.group(1)) if match else None
+    if not flavour:
         return question
     latest = _latest_ib_records()
     if not latest:
@@ -13299,7 +13304,7 @@ def _with_variant_ib_context(question: str) -> str:
             row = session.run(
                 "MATCH (ib:IB {variant:$variant}) WHERE ib.tag STARTS WITH $prefix "
                 "RETURN ib.tag AS tag ORDER BY right(ib.tag, 15) DESC LIMIT 1",
-                variant=match.group(1), prefix=f"{series.group(1)}_{match.group(1)}_X_",
+                variant=flavour, prefix=f"{series.group(1)}_{flavour}_X_",
             ).single()
     finally:
         driver.close()
@@ -16270,13 +16275,9 @@ def _cern_now() -> datetime:
 
 
 def _flavour_in(question: str) -> str | None:
-    """A sub-IB flavour named as a word; case matters for the short ones, so "ok", "hi" and "tf" in prose don't count."""
-    for match in re.finditer(rf"(?<![A-Za-z0-9_])({_all_variants_re()})(?![A-Za-z0-9])", question, re.IGNORECASE):
-        word = match.group(1)
-        if len(word) <= 3 and word != word.upper():
-            continue
-        return _all_variants()[word.lower()]
-    return None
+    """The first sub-IB flavour named in the question; "hi", "rock" and "tf" in prose don't count."""
+    named = flavours.mentioned(question)
+    return named[0] if named else None
 
 
 def _newest_flavour_tag(flavour: str, series: tuple[int, int] | None = None, with_results: bool = True) -> str | None:

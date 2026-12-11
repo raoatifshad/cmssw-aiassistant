@@ -97,6 +97,32 @@ class UsedEverywhereTests(unittest.TestCase):
         self.assertEqual(api_server._all_variants()["root644"], "ROOT644")
         self.assertIn("HI", api_server._all_variants().values())
 
+    def test_mentioned_in_any_case_and_word_like_names_only_in_context(self):
+        self.assertEqual(flavours.mentioned("is there any errors in clang ib last week?"), ["CLANG"])
+        self.assertEqual(flavours.mentioned("asan and Ubsan failures"), ["ASAN", "UBSAN"])
+        self.assertEqual(flavours.mentioned("hi, what failed?"), [])
+        self.assertEqual(flavours.mentioned("is HI built?"), ["HI"])
+        self.assertEqual(flavours.mentioned("failures in the hi ib"), ["HI"])
+        self.assertEqual(flavours.mentioned("the rock builds"), ["ROCK"])
+        self.assertEqual(flavours.mentioned("rock and roll"), [])
+        self.assertEqual(flavours.mentioned("tf flavour failures"), ["TF"])
+        self.assertEqual(flavours.mentioned("relval failures in the test build"), [])  # new short names: capitals only
+        self.assertEqual(flavours.mentioned("this is it"), [])
+        self.assertEqual(flavours.mentioned("539 in clang"), ["CLANG"])
+        self.assertEqual(flavours.mentioned("does clang have more failures than primary?"), ["CLANG"])
+        self.assertEqual(flavours.mentioned("clang warnings for CMSSW_20_1_X_2026-10-12-1100"), [])  # the analyzer
+        self.assertEqual(flavours.mentioned("which PRs update Geant4?"), [])                      # the software
+        self.assertEqual(flavours.mentioned("failures in the TF_X IBs"), ["TF"])
+        self.assertEqual(flavours.mentioned("is there a ubsan_logs folder?"), [])
+
+    def test_old_rules_read_lower_case_flavours(self):
+        with patch.object(flavours, "queues", return_value=None):
+            self.assertIn("Clang compiler", api_server._ib_variant_glossary_answer("what is clang?"))
+            self.assertIn("Clang compiler", api_server._ib_variant_glossary_answer("what is clang ib?"))
+            self.assertIsNone(api_server._ib_variant_glossary_answer("errors in clang ib last week?"))
+        self.assertEqual(api_server._flavour_in("any failures in the asan ib?"), "ASAN")
+        self.assertIsNone(api_server._flavour_in("hi, is anything broken?"))
+
     def test_patterns_follow_the_names(self):
         follow_up = api_server._flavour_re(api_server._FOLLOW_UP_FLAVOUR, api_server._variant_names() + ("main",), re.IGNORECASE)
         self.assertTrue(follow_up.match("and what about ROOT644?"))

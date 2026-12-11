@@ -50,7 +50,7 @@ def scope(question: str) -> dict | None:
     arch = [_ARCH_WORDS.get(a.lower(), a.lower()) for a in dict.fromkeys(_ARCH_RE.findall(rest))]
     rest = _ARCH_RE.sub(" ", rest)
     releases = list(dict.fromkeys(_RELEASE_RE.findall(rest)))
-    named = [f for f in flavours.names() if re.search(rf"(?<![\w-]){f}(?![\w-])", rest, 0 if flavours.is_word_like(f) else re.IGNORECASE)]
+    named = flavours.mentioned(rest)
     kinds = [len([a for a in arch if re.match(p, a)]) for p in (r"(?:el|slc|fc|cc|cs)\d", r"(?:aarch64|riscv64|ppc64le|amd64)$", r"gcc\d")]
     if len(releases) > 1 or len(named) > 1 or max(kinds) > 1:
         return None

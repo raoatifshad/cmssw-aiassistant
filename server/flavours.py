@@ -9,7 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeout
 
 # also ordinary or CMS words: only a flavour when written exactly like this
-WRITTEN_AS_IS = frozenset({"HI", "HLT", "TF", "ROCK", "GEANT4"})
+WRITTEN_AS_IS = frozenset({"HI", "HLT", "TF", "ROCK", "GEANT4", "CLANG"})
 
 # what a name means; config.map has only the build settings, not this
 MEANINGS = {
@@ -112,6 +112,43 @@ def is_word_like(name: str) -> bool:
 def any_case(leave_out: frozenset = frozenset()) -> tuple[str, ...]:
     """Names for matching in any letter case: no new short names without a digit, and none of leave_out."""
     return tuple(n for n in names() if n not in leave_out and not _new_and_word_like(n))
+
+
+_CONTEXT_AFTER_RE = re.compile(r"\s+(?:sub[\s-]*)?(?:ibs?|builds?|flavou?rs?|variants?|sub[\s-]*ibs?)\b", re.IGNORECASE)
+_CONTEXT_BEFORE_RE = re.compile(r"\b(?:flavou?rs?|variants?)\s+$", re.IGNORECASE)
+_IN_AT_END_RE = re.compile(r"\b(?:in|for|on)\s+(?:the\s+)?$", re.IGNORECASE)
+_PRIMARY_RE = re.compile(r"\b(?:primary|sub[\s-]*ibs?)\b", re.IGNORECASE)
+
+
+def _flavour_context(text: str, start: int, end: int) -> bool:
+    """IB/build/flavour next to the name, "in <name>" ending the question, or a comparison with the primary IB."""
+    return bool(_CONTEXT_AFTER_RE.match(text, end) or _CONTEXT_BEFORE_RE.search(text[:start])
+                or _IN_AT_END_RE.search(text[:start]) and re.fullmatch(r"\s*[?.!]*\s*", text[end:])
+                or _PRIMARY_RE.search(text))
+
+
+def mentioned(text: str) -> list[str]:
+    """Flavours named in the text, in order: in any letter case, except word-like names, which count only
+    when written as the flavour is ("HI"); the listed ones also in a flavour context ("the rock IB", "539 in clang")."""
+    found = []
+    for name in names():
+        for m in re.finditer(rf"(?<![\w-]){re.escape(name)}(?:(?![\w-])|(?=_X(?![A-Za-z0-9])))", text, re.IGNORECASE):
+            if is_word_like(name) and m.group(0) != name and not (name in WRITTEN_AS_IS and _flavour_context(text, m.start(), m.end())):
+                continue
+            found.append((m.start(), name))
+            break
+    return [name for _, name in sorted(found)]
+
+
+def canonical(word: str) -> str | None:
+    """The flavour name for a word in any letter case."""
+    return {n.lower(): n for n in names()}.get(word.lower())
+
+
+def pattern(among=None) -> str:
+    """A regex alternation of the flavour names (or of `among`): any letter case, word-like names only as written."""
+    parts = [n if is_word_like(n) else f"(?i:{re.escape(n)})" for n in sorted(among or names(), key=len, reverse=True)]
+    return "|".join(parts)
 
 
 def _reset() -> None:
