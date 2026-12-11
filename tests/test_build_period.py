@@ -38,6 +38,12 @@ class ReadTests(unittest.TestCase):
         self.assertEqual(read("since when is the asan ib failing?").kind, "other")
         self.assertEqual(build_form.read_continued("and last week?", {**build_form.DEFAULTS, "tag": "x"}).reason, "a period in a follow-up")
 
+    def test_day_and_month_questions_read_with_their_period(self):
+        r = read("what failed yesterday")
+        self.assertEqual((r.kind, r.form["period"]["label"], r.form["flavour"]), ("form", "2026-12-10 (CERN time)", None))
+        r = read("what failed in August?")
+        self.assertEqual((r.kind, r.form["period"]["label"]), ("form", "2026-08-01 to 2026-08-31 (CERN time)"))
+
     def test_without_a_period_nothing_changes(self):
         r = read("what failed in the latest asan ib?")
         self.assertEqual(r.kind, "form")
