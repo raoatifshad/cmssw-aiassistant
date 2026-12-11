@@ -23077,6 +23077,8 @@ def _ai_supervise(req: ChatRequest, first: "ChatResponse", sid: str, history: li
         print(f"AI supervisor: dropped known question {known[:90]!r}: it asks about reports, the person asked whether it is new")
         known = ""
     subject = _conversation_workflow(question, sid)
+    if subject and subject not in first.answer:
+        subject = None   # the rules took the question as a new topic: no workflow to keep
     if known and subject and subject not in known:
         print(f"AI supervisor: dropped known question {known[:90]!r}: it leaves out workflow {subject}, which the conversation is about")
         known = ""

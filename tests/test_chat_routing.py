@@ -5772,6 +5772,20 @@ class RejectedAnswerKeepsWorkflowTests(unittest.TestCase):
         self.assertIn("38551.85", final.answer)
         a._last_workflow_contexts.pop("s-reject", None)
 
+    def test_a_new_topic_keeps_its_known_question_retry(self):
+        from server import api_server as a
+        a._last_workflow_contexts["s-topic"] = "38551.85"
+        first = a.ChatResponse(answer="Failing flavours: ...", session_id="s-topic", route="capability:ib_summary", citations=[], github_matches=None, actions=[])
+        req = a.ChatRequest(question="which flavours failed in the latest IB?", session_id="s-topic")
+        second = a.ChatResponse(answer="ASAN and UBSAN failed", session_id="s-topic", route="deterministic:x", citations=[], github_matches=None, actions=[])
+        verdicts = iter([{"fits": False, "problem": "x"}, {"fits": True, "problem": ""}])
+        with patch.object(a, "_ai_judged", side_effect=lambda *x: next(verdicts)), \
+                patch.object(a, "_ai_routed", return_value={"standalone": req.question, "known": "which flavours of the latest IB fail?"}), \
+                patch.object(a, "_known_question_invents", return_value=False), patch.object(a, "_chat", return_value=second):
+            final, known = a._ai_supervise(req, first, "s-topic", [])
+        self.assertEqual(final.answer, "ASAN and UBSAN failed")
+        a._last_workflow_contexts.pop("s-topic", None)
+
     def test_a_question_with_its_own_subject_is_not_bound_to_the_old_workflow(self):
         from server import api_server as a
         a._last_workflow_contexts["s-own"] = "38551.85"
