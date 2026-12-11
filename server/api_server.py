@@ -3953,14 +3953,20 @@ def _run_searches(searches: dict, limit_s: float) -> dict[str, _Search]:
     return out
 
 
-# a question naming its own scope is a new topic: a build, release, flavour, architecture, package or item
-_OWN_SCOPE_RE = re.compile(r"(?<![\w.])\d{1,8}\.\d{1,7}(?![\w]|\.\d)|#\d{3,6}\b|\b(?:pr|issue)\s*#?\d{3,6}\b|\b(?:latest|newest|today|yesterday|"
-                           r"ibs?|builds?|releases?|flavou?rs?|architectures?|relvals|unit\s+tests)\b|(?<![\w.])\d{1,2}_\d{1,2}\b|\b[A-Z]\w+/[A-Z]\w+", re.IGNORECASE)
+# its own item: another workflow, an issue or PR number, a package ("FWCore/Framework", not "PR/issue")
+_OWN_ITEM_RE = re.compile(r"(?<![\w.])\d{1,8}\.\d{1,7}(?![\w]|\.\d)|#\d{3,6}\b|\b(?i:pr|issue)\s*#?\d{3,6}\b|\b[A-Z][A-Za-z0-9]*[a-z]\w*/[A-Z]\w*[a-z]\w*")
+# pointing back at what was said: "is it failing there too?", "and in ASAN?"
+_POINTS_BACK_TO_RE = re.compile(r"^\W*(?:and|what\s+about|how\s+about)\b|\b(?:it|its|it's|this|that|them|they|there|too|also|same)\b", re.IGNORECASE)
+# a scope of its own makes a question without a reference back a new topic
+_OWN_SCOPE_RE = re.compile(r"\b(?:latest|newest|today|yesterday|ibs?|builds?|releases?|flavou?rs?|architectures?|relvals|unit\s+tests)\b"
+                           r"|(?<![\w.])\d{1,2}_\d{1,2}\b", re.IGNORECASE)
 
 
 def _conversation_workflow(question: str, session_id: str) -> str | None:
-    """The workflow a follow-up without a scope of its own ("is there any PR or issue open?") is about."""
-    if _OWN_SCOPE_RE.search(question) or IB_TAG_RE.search(question) or _requested_ib_arch(question) or flavours.mentioned(question):
+    """The workflow a follow-up is about: "is there any PR or issue open?", "is it failing in the latest IB too?", "and in ASAN?"."""
+    if _OWN_ITEM_RE.search(question) or IB_TAG_RE.search(question):
+        return None
+    if not _POINTS_BACK_TO_RE.search(question) and (_OWN_SCOPE_RE.search(question) or _requested_ib_arch(question) or flavours.mentioned(question)):
         return None
     return _last_workflow_contexts.get(session_id)
 
