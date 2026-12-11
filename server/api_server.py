@@ -3671,11 +3671,8 @@ def _render_pr_evidence_rows(term: str, rows: list[dict], via_llm: bool = False,
         header = f"PR evidence matching `{term}`{suffix}:"
     lines = [header]
     for row in rows:
-        lines.append(
-            f"- **{row['repo']} #{row['pr_number']}** - {row['title']} "
-            f"({'merged ' + str(row['merged_at']) if row['merged_at'] else 'not merged, state `' + str(row.get('state') or 'unknown') + '`'})"
-        )
-        evidence = ", ".join(row["evidence"])
+        lines.append(f"- **{row['repo']} #{row['pr_number']}** - {row['title']} ({_pr_state_label(row)})")
+        evidence = ", ".join(_EVIDENCE_WORDS.get(e, e) for e in row["evidence"])
         details = [f"evidence: {evidence}"]
         if row["matched_files"]:
             details.append(f"changed files: {', '.join(row['matched_files'])}")
@@ -3691,10 +3688,22 @@ def _render_pr_evidence_rows(term: str, rows: list[dict], via_llm: bool = False,
                 f"({row['matched_occurrences']} occurrences)"
             )
         lines.append(f"  - {'; '.join(details)}")
-    lines.append(
-        "These links establish relevance only. Package-level unit-test results do not identify a specific failing test or prove a PR caused or fixed it."
-    )
+    lines.append("These links establish relevance only, not a cause or a fix."
+                 + (" Package-level unit-test results do not identify a specific failing test." if any(r["matched_unit_tests"] for r in rows) else ""))
     return "\n".join(lines)
+
+
+_EVIDENCE_WORDS = {"pr_comment": "mentioned in a comment only", "pr_title": "named in the title", "pr_description": "named in the description",
+                   "changed_file_path": "changes a matching file", "failed_unit_test_package": "touches a failing unit-test package",
+                   "warning_changed_file": "changes a file with the warning"}
+
+
+def _pr_state_label(row: dict) -> str:
+    """"merged 2026-12-02, not open", "open", "closed without merging"."""
+    if row.get("merged_at"):
+        return f"merged {str(row['merged_at'])[:10]}, not open"
+    state = str(row.get("state") or "").lower()
+    return {"open": "**open**", "closed": "closed without merging"}.get(state, f"not merged, state `{state or 'unknown'}`")
 
 
 _PR_SEARCH_ROW_LIMIT = 20  # matches find_prs_for_error's own default -- kept as an

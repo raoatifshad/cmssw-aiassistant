@@ -492,9 +492,12 @@ class GitHubStalenessTests(unittest.TestCase):
         row = {"repo": "cmssw", "pr_number": 52384, "title": "Fix", "merged_at": None, "state": "open",
                "evidence": ["pr_title"], "matched_files": [], "matched_unit_tests": [], "matched_warnings": 0}
         answer = _render_pr_evidence_rows("ROOT642", [row])
-        self.assertIn("not merged, state `open`", answer)
-        self.assertNotIn("merged unknown", answer)
-        self.assertIn("(merged 2026-11-02)", _render_pr_evidence_rows("X", [dict(row, merged_at="2026-11-02")]))
+        self.assertIn("(**open**)", answer)
+        self.assertNotIn("merged", answer.split("\n")[1])
+        self.assertIn("(merged 2026-11-02, not open)", _render_pr_evidence_rows("X", [dict(row, merged_at="2026-11-02T19:55:55Z")]))
+        self.assertIn("(closed without merging)", _render_pr_evidence_rows("X", [dict(row, state="closed")]))
+        self.assertIn("mentioned in a comment only", _render_pr_evidence_rows("X", [dict(row, evidence=["pr_comment"])]))
+        self.assertNotIn("unit-test", answer)
 
 
 class KnownErrorListPartialBuildTests(unittest.TestCase):
