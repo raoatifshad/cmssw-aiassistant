@@ -1,0 +1,11 @@
+# Number words in time periods ("last two weeks"): word: number.
+one: 1
+two: 2
+three: 3
+four: 4
+five: 5
+six: 6
+seven: 7
+ten: 10
+a: 1
+an: 1

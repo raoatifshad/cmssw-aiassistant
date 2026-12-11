@@ -4,26 +4,16 @@ from __future__ import annotations
 import difflib
 import re
 
-from server import flavours, period
+from server import flavours, period, word_lists
 from server.question_form import MAX_QUESTION_CHARS, Reading
 
 DEFAULTS = {"subject": "all", "operation": "list", "change": None, "chosen": True, "tag": None, "release": None, "flavour": None, "arch": [], "period": None}
 
 # the words of a plain question about what fails in a build; any other word may change what is asked
-_VOCABULARY = frozenset("""
-a an the is are was were be been has have had do does did can could would will please pls thanks thank you hi hello hey ok okay so then great now right currently current at moment still yet
-i we me us my our tell give show list see want know need like check look looking get find let display what which whats what's how hows how's who any anything something everything all some many much number count
-of in on for with from to by and or if that overall quick quickly general actually exactly here see shift shifter
-latest newest last recent most recently ib build builds built cmssw release version integration architecture arch platform flavour flavor
-relval relvals val vals workflow workflows flow flows wf wfs matrix validation unit units test tests ut uts
-fail fails failed failing failure failures broken break red green clean healthy health state status error errors wrong problem problems problematic bad good fine doing result results compile compiles compiled compiling compilation
-building there's theres ones happening going affected
-whether bot rn i'm that's confirm occurred seeing overview situation shape side unittest unittests shows thx successfully recover
-new newly started fixed recovered resolved anymore compared compare previous earlier got get regression regressions
-""".split()) | {"rel"}
-_CONTEXT_WORDS = frozenset("only just there it its this that these those them they about same also too one".split())
+_VOCABULARY = word_lists.words("build_vocabulary")
+_CONTEXT_WORDS = word_lists.words("build_context_words")
 # close to a known word, but asking for something else
-_NOT_A_TYPO = frozenset("architectures flavours releases integrations compiler compilers latter lately newer failsafe workload resulted".split())
+_NOT_A_TYPO = word_lists.words("build_not_a_typo")
 _NEW_RE = re.compile(r"\b(?:new|newly|started|regressions?)\b", re.IGNORECASE)
 _FIXED_RE = re.compile(r"\b(?:fixed|recover(?:ed)?|resolved)\b", re.IGNORECASE)
 _MISSPELT_RE = re.compile(r"fa[il]{1,3}\w*|fial\w*|rel?va?ls?|lat\w{2,4}t|lates|workfl\w+")
@@ -31,7 +21,7 @@ _MISSPELT_RE = re.compile(r"fa[il]{1,3}\w*|fial\w*|rel?va?ls?|lat\w{2,4}t|lates|
 TAG_RE = re.compile(r"\bCMSSW_(\d+_\d+)(?:_([A-Za-z0-9]+))?_X_(\d{4}-\d\d-\d\d-\d{4})\b")
 _RELEASE_RE = re.compile(r"(?<![\w.])(?:CMSSW_)?(\d{1,2}_\d{1,2})(?:_X)?(?![\w.])")
 _ARCH_RE = re.compile(r"\b(?:(?:el|slc|fc|cc|cs)\d+(?:_\w+)*|aarch64|arm(?:64)?|riscv(?:64)?|ppc64le|power|amd64|x86(?:_64)?|gcc\d+)\b", re.IGNORECASE)
-_ARCH_WORDS = {"arm": "aarch64", "arm64": "aarch64", "riscv": "riscv64", "power": "ppc64le", "x86": "amd64", "x86_64": "amd64"}
+_ARCH_WORDS = word_lists.pairs("arch_words")
 _STATE_RE = re.compile(r"\b(?:fa[il]{1,3}\w*|fial\w*|broken|red|green|clean|healthy|health|state|status|errors?|wrong|problem\w*|bad|ok|okay|fine|good|doing|compil\w*|results?)\b", re.IGNORECASE)
 _COMPILED_RE = re.compile(r"\b(?:compil\w*|built|(?<!integration )build\s+(?:errors?|fail\w*|status|problems?)|(?:fail\w*|did\S*(?:\s+\S+){0,5}?)\s+(?:to\s+)?build)\b", re.IGNORECASE)
 _NOT_PLAIN_RE = re.compile(

@@ -1,0 +1,14 @@
+# The words of a plain question about what fails in a build.
+# Any other word may change what is asked, and then the build form does not answer.
+a actually affected all an and any anymore anything arch architecture are at bad be been bot break broken
+build building builds built by can check clean cmssw compare compared compilation compile compiled compiles
+compiling confirm could count current currently did display do does doing earlier error errors everything
+exactly fail failed failing fails failure failures find fine fixed flavor flavour flow flows for from general
+get give going good got great green had happening has have health healthy hello here hey hi how how's hows i
+i'm ib if in integration is know last latest let like list look looking many matrix me moment most much my
+need new newest newly now number occurred of ok okay on ones or our overall overview platform please pls
+previous problem problematic problems quick quickly recent recently recover recovered red regression
+regressions rel release relval relvals resolved result results right rn see seeing shape shift shifter show
+shows side situation so some something started state status still successfully tell test tests thank thanks
+that that's the then there's theres thx to unit units unittest unittests us ut uts val validation vals version
+want was we were wf wfs what what's whats whether which who will with workflow workflows would wrong yet you

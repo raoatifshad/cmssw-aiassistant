@@ -11,11 +11,13 @@ import re
 from dataclasses import dataclass
 from zoneinfo import ZoneInfo
 
+from server import word_lists
+
 CERN = ZoneInfo("Europe/Zurich")
 _DAYS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
 _MONTHS = ("january", "february", "march", "april", "may", "june", "july", "august", "september", "october", "november", "december")
-_NUMBERS = {"one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7, "ten": 10, "a": 1, "an": 1}
-_N = r"(\d{1,3}|one|two|three|four|five|six|seven|ten|a|an)"
+_NUMBERS = {word: int(n) for word, n in word_lists.pairs("period_numbers").items()}
+_N = r"(\d{1,3}|" + "|".join(map(re.escape, _NUMBERS)) + ")"
 _DAY_RE = r"(mon|tues?|wed(?:nes)?|thu(?:rs?)?|fri|sat(?:ur)?|sun)(?:day)?"
 _MONTH_RE = (r"(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sept?(?:ember)?|oct(?:ober)?|nov(?:ember)?"
              r"|dec(?:ember)?)\b")

@@ -8,33 +8,13 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeout
 
+from server import word_lists
+
 # also ordinary or CMS words: only a flavour when written exactly like this
-WRITTEN_AS_IS = frozenset({"HI", "HLT", "TF", "ROCK", "GEANT4", "CLANG"})
+WRITTEN_AS_IS = word_lists.words("flavours_written_as_is")
 
 # what a name means; config.map has only the build settings, not this
-MEANINGS = {
-    "ASAN": "AddressSanitizer build (memory-error detection)",
-    "UBSAN": "UndefinedBehaviorSanitizer build",
-    "DBG": "debug build",
-    "NONLTO": "built without link-time optimisation",
-    "CLANG": "built with the Clang compiler",
-    "DEVEL": "development branch of the externals/toolchain",
-    "MULTIARCHS": "micro-architecture build",
-    "MULTIARCHSV4": "micro-architecture build targeting x86-64-v4",
-    "ROOT6": "built against ROOT's development branch",
-    "ROOT640": "built against ROOT 6.40",
-    "ROOT642": "built against ROOT 6.42",
-    "GEANT4": "Geant4 variant",
-    "G4VECGEOM": "Geant4 with VecGeom",
-    "G4ADEPT": "Geant4 AdePT variant",
-    "CUDART": "CUDA-runtime variant",
-    "PY314": "built with Python 3.14",
-    "CPP23": "built as C++23",
-    "CXXMODULE": "C++-modules build",
-    "EVTGEN3": "EvtGen 3 variant",
-    "TF": "TensorFlow variant",
-    "ROCK": "AMD ROCm (TheRock) variant",
-}
+MEANINGS = word_lists.pairs("flavour_meanings")
 
 # the names used before the database is read, and while it can't be
 _START = tuple(MEANINGS)

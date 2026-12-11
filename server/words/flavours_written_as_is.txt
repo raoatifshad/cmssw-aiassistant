@@ -1,0 +1,7 @@
+# Flavour names that are also ordinary or CMS words: a flavour only when written exactly like this.
+CLANG
+GEANT4
+HI
+HLT
+ROCK
+TF

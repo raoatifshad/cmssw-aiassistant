@@ -1,0 +1,23 @@
+# IB flavour name: what it means (config.map has only the build settings, not this).
+# The order is kept: these are also the flavour names used before the database is read.
+ASAN: AddressSanitizer build (memory-error detection)
+UBSAN: UndefinedBehaviorSanitizer build
+DBG: debug build
+NONLTO: built without link-time optimisation
+CLANG: built with the Clang compiler
+DEVEL: development branch of the externals/toolchain
+MULTIARCHS: micro-architecture build
+MULTIARCHSV4: micro-architecture build targeting x86-64-v4
+ROOT6: built against ROOT's development branch
+ROOT640: built against ROOT 6.40
+ROOT642: built against ROOT 6.42
+GEANT4: Geant4 variant
+G4VECGEOM: Geant4 with VecGeom
+G4ADEPT: Geant4 AdePT variant
+CUDART: CUDA-runtime variant
+PY314: built with Python 3.14
+CPP23: built as C++23
+CXXMODULE: C++-modules build
+EVTGEN3: EvtGen 3 variant
+TF: TensorFlow variant
+ROCK: AMD ROCm (TheRock) variant

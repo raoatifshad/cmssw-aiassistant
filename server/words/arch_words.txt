@@ -1,0 +1,7 @@
+# Short names for an architecture: name: the word used in architecture names.
+arm: aarch64
+arm64: aarch64
+riscv: riscv64
+power: ppc64le
+x86: amd64
+x86_64: amd64
