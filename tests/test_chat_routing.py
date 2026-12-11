@@ -5654,3 +5654,13 @@ class OpenIssueForWorkflowContextTests(unittest.TestCase):
         self.assertEqual(searched["terms"], ["38551.85"])
         self.assertIn("52642", answer)
         self.assertIsNone(a._open_issue_answer("is there any PR or issue open?", None))
+
+
+class WorkflowWhyNamesOpenIssueTests(unittest.TestCase):
+    def test_open_issues_naming_the_workflow_as_a_whole_number(self):
+        from server import api_server as a
+        rows = [{"number": 52642, "title": "RelVal `38551.85` failing with `Das Error` both on ARM/x86-64", "body": "", "in_title": True},
+                {"number": 50000, "title": "Something else", "body": "see 138551.85 and 38551.851", "in_title": False},
+                {"number": 49999, "title": "Old DAS problems", "body": "also 38551.85 here", "in_title": False}]
+        with patch.object(a, "_run_query", return_value=rows):
+            self.assertEqual([r["number"] for r in a._open_issues_naming_workflow("38551.85")], [52642, 49999])

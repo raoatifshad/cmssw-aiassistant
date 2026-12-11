@@ -14021,6 +14021,10 @@ def _workflow_why_failing_answer(question: str, session_id: str) -> str | None:
             "it), so the exit code above is the most specific cause available locally; the step log on the IB page "
             "has the full message."
         )
+    reported = _open_issues_naming_workflow(workflow_id)
+    if reported:
+        lines.append("\n**Existing investigation:** " + "; ".join(f"open issue **#{r['number']}** - {r['title']}" for r in reported)
+                     + ". It reports this failure; that alone doesn't confirm its cause.")
     recurrence = get_relval_recurrence(workflow_id, name=records[0]["name"])
     if recurrence.get("total_appearances"):
         history = (
@@ -14033,6 +14037,19 @@ def _workflow_why_failing_answer(question: str, session_id: str) -> str | None:
             history += f", plus **{recurrence['das_error_appearances']} DAS-error** record(s)"
         lines.append(history + ".")
     return "\n".join(lines)
+
+
+def _open_issues_naming_workflow(workflow_id: str, limit: int = 3) -> list[dict]:
+    """Open cmssw Issues naming the workflow as a whole number ("38551.85", not "138551.85"), title matches first."""
+    try:
+        rows = _run_query("MATCH (i:Issue {repo:'cmssw'}) WHERE toLower(coalesce(i.state, '')) = 'open' AND (i.title CONTAINS $w OR i.body CONTAINS $w) "
+                          "RETURN i.number AS number, i.title AS title, i.body AS body, i.title CONTAINS $w AS in_title ORDER BY in_title DESC, number DESC LIMIT 20",
+                          {"w": workflow_id})
+    except Exception as exc:
+        print(f"WARNING: open issues for {workflow_id} not searched: {exc}")
+        return []
+    exact = re.compile(rf"(?<![\d.]){re.escape(workflow_id)}(?![\d])")
+    return [{"number": r["number"], "title": r["title"]} for r in rows if exact.search(r["title"] or "") or exact.search(r["body"] or "")][:limit]
 
 
 _DAS_ERROR_EXPLANATION = (
