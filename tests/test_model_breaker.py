@@ -27,5 +27,23 @@ class BreakerTests(unittest.TestCase):
         self.assertEqual(b.choose("glm", "oss"), "glm")
 
 
+
+class QuickCallsCountTests(unittest.TestCase):
+    def test_late_quick_calls_pause_the_investigation_model(self):
+        import time
+        from server import api_server as a
+        a._investigation_breaker.reset()
+
+        def call(model):
+            if model == a.DEFAULT_MODEL:
+                time.sleep(0.3)
+            return "reply"
+        with patch.object(a, "_QUICK_CHECK_GRACE_S", 0.05), patch.object(a, "REVIEW_MODEL", "oss"), patch.object(a, "DEFAULT_MODEL", "glm"):
+            for _ in range(model_breaker.MAX_FAILURES):
+                self.assertEqual(a._preferred_in_time("test", call), "reply")
+            self.assertEqual(a._investigation_breaker.choose("glm", "oss"), "oss")
+        a._investigation_breaker.reset()
+
+
 if __name__ == "__main__":
     unittest.main()
