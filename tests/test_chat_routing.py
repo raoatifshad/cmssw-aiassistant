@@ -5784,6 +5784,16 @@ class RejectedAnswerKeepsWorkflowTests(unittest.TestCase):
         self.assertEqual(final.answer, "ASAN and UBSAN failed")
         a._last_workflow_contexts.pop("s-topic", None)
 
+    def test_new_topics_and_whole_numbers(self):
+        from server import api_server as a
+        a._last_workflow_contexts["s-scope"] = "1.0"
+        self.assertIsNone(a._conversation_workflow("which relvals failed in the latest IB?", "s-scope"))
+        self.assertIsNone(a._conversation_workflow("any failures in asan?", "s-scope"))
+        self.assertEqual(a._conversation_workflow("is there any PR or issue open?", "s-scope"), "1.0")
+        self.assertFalse(a._names_workflow("workflow 11.0 and 1.01", "1.0"))
+        self.assertTrue(a._names_workflow("see `1.0` here", "1.0"))
+        a._last_workflow_contexts.pop("s-scope", None)
+
     def test_a_question_with_its_own_subject_is_not_bound_to_the_old_workflow(self):
         from server import api_server as a
         a._last_workflow_contexts["s-own"] = "38551.85"

@@ -3953,11 +3953,20 @@ def _run_searches(searches: dict, limit_s: float) -> dict[str, _Search]:
     return out
 
 
+# a question naming its own scope is a new topic: a build, release, flavour, architecture, package or item
+_OWN_SCOPE_RE = re.compile(r"(?<![\w.])\d{1,8}\.\d{1,7}(?![\w]|\.\d)|#\d{3,6}\b|\b(?:pr|issue)\s*#?\d{3,6}\b|\b(?:latest|newest|today|yesterday|"
+                           r"ibs?|builds?|releases?|flavou?rs?|architectures?|relvals|unit\s+tests)\b|(?<![\w.])\d{1,2}_\d{1,2}\b|\b[A-Z]\w+/[A-Z]\w+", re.IGNORECASE)
+
+
 def _conversation_workflow(question: str, session_id: str) -> str | None:
-    """The workflow a follow-up without its own subject is about: none when the question names a workflow, build, PR or issue itself."""
-    if re.search(r"(?<![\w.])\d{1,8}\.\d{1,7}(?![\w]|\.\d)|#\d{3,6}\b|\b(?:pr|issue)\s*#?\d{3,6}\b", question, re.IGNORECASE) or IB_TAG_RE.search(question):
+    """The workflow a follow-up without a scope of its own ("is there any PR or issue open?") is about."""
+    if _OWN_SCOPE_RE.search(question) or IB_TAG_RE.search(question) or _requested_ib_arch(question) or flavours.mentioned(question):
         return None
     return _last_workflow_contexts.get(session_id)
+
+
+def _names_workflow(text: str, workflow: str) -> bool:
+    return bool(re.search(rf"(?<![\w.]){re.escape(workflow)}(?![\w]|\.\d)", text or ""))
 
 
 def _turn_workflow(question: str, session_id: str) -> str | None:
@@ -23079,15 +23088,13 @@ def _ai_supervise(req: ChatRequest, first: "ChatResponse", sid: str, history: li
         print(f"AI supervisor: dropped known question {known[:90]!r}: it asks about reports, the person asked whether it is new")
         known = ""
     subject = _conversation_workflow(question, sid)
-    if subject and subject not in first.answer:
-        subject = None   # the rules took the question as a new topic: no workflow to keep
-    if known and subject and subject not in known:
+    if known and subject and not _names_workflow(known, subject):
         print(f"AI supervisor: dropped known question {known[:90]!r}: it leaves out workflow {subject}, which the conversation is about")
         known = ""
     if known and known.strip().lower() != question.strip().lower():
         try:
             second = _chat(req.model_copy(update={"question": known, "session_id": sid}))
-            if subject and subject not in second.answer:
+            if subject and not _names_workflow(second.answer, subject):
                 raise ValueError(f"its answer is not about workflow {subject}")
             if second.route != _NEEDS_AI_ROUTE and not second.route.startswith(("clarification", "error")) and (nothing_yet or second.answer != first.answer):
                 second_verdict = None if _scope_mismatch(question, second.answer) else _ai_judged(question, second.answer, history)
