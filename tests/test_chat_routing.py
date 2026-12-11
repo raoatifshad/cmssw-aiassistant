@@ -5664,3 +5664,13 @@ class WorkflowWhyNamesOpenIssueTests(unittest.TestCase):
                 {"number": 49999, "title": "Old DAS problems", "body": "also 38551.85 here", "in_title": False}]
         with patch.object(a, "_run_query", return_value=rows):
             self.assertEqual([r["number"] for r in a._open_issues_naming_workflow("38551.85")], [52642, 49999])
+
+
+class WorkflowHistoryLineTests(unittest.TestCase):
+    def test_one_count_per_kind_since_the_data_starts(self):
+        from server import api_server as a
+        with patch.object(a, "_relval_data_start", return_value="2026-10-26"):
+            self.assertEqual(a._history_line({"total_appearances": 755, "failed_appearances": 0, "das_error_appearances": 755}),
+                             "\nHistory since our data starts (2026-10-26), all IBs and architectures: **DAS error in all 755 records**.")
+            self.assertEqual(a._history_line({"total_appearances": 137, "failed_appearances": 75, "das_error_appearances": 2, "known_error_appearances": 3}),
+                             "\nHistory since our data starts (2026-10-26), all IBs and architectures: failed in **75 of 137** records, DAS error in **2**, known error in 3.")

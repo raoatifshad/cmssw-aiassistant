@@ -14027,16 +14027,34 @@ def _workflow_why_failing_answer(question: str, session_id: str) -> str | None:
                      + ". It reports this failure; that alone doesn't confirm its cause.")
     recurrence = get_relval_recurrence(workflow_id, name=records[0]["name"])
     if recurrence.get("total_appearances"):
-        history = (
-            f"\nHistory: failed in **{recurrence['failed_appearances']} of {recurrence['total_appearances']}** "
-            f"imported record(s) across all IBs/architectures"
-        )
-        if recurrence.get("known_error_appearances"):
-            history += f", plus {recurrence['known_error_appearances']} known-error record(s)"
-        if recurrence.get("das_error_appearances"):
-            history += f", plus **{recurrence['das_error_appearances']} DAS-error** record(s)"
-        lines.append(history + ".")
+        lines.append(_history_line(recurrence))
     return "\n".join(lines)
+
+
+def _relval_data_start() -> str | None:
+    """The date of the oldest build with RelVal results."""
+    try:
+        rows = _run_query("MATCH (ib:IB) WHERE EXISTS { (ib)-[:RAN_RELVAL]->() } RETURN min(right(ib.tag, 15)) AS oldest", {})
+    except Exception as exc:
+        print(f"WARNING: oldest RelVal build not read: {exc}")
+        return None
+    return rows[0]["oldest"][:10] if rows and rows[0]["oldest"] else None
+
+
+def _history_line(recurrence: dict) -> str:
+    """One count per kind: "DAS error in all 755 records" rather than "failed in 0 of 755, plus 755 DAS-error"."""
+    total, failed = recurrence["total_appearances"], recurrence.get("failed_appearances", 0)
+    das, known = recurrence.get("das_error_appearances", 0), recurrence.get("known_error_appearances", 0)
+    start = _relval_data_start()
+    head = f"\nHistory since our data starts{f' ({start})' if start else ''}, all IBs and architectures: "
+    if das == total:
+        return head + f"**DAS error in all {total:,} records**."
+    parts = [f"failed in **{failed:,} of {total:,}** records"]
+    if das:
+        parts.append(f"DAS error in **{das:,}**")
+    if known:
+        parts.append(f"known error in {known:,}")
+    return head + ", ".join(parts) + "."
 
 
 def _open_issues_naming_workflow(workflow_id: str, limit: int = 3) -> list[dict]:
