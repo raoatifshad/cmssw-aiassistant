@@ -22438,8 +22438,9 @@ def _build_form_response(req: ChatRequest) -> "ChatResponse | None":
     if not found:
         return None
     text, form = found
-    _latest_ib_contexts[sid] = form["tag"]
-    build_form.last[sid] = form
+    if form["tag"]:   # a period is about many builds: follow-ups go to the current chatbot
+        _latest_ib_contexts[sid] = form["tag"]
+        build_form.last[sid] = form
     question_form.last.pop(sid, None)   # "them" is now about this build
     response = _chat_response(sid, req.question, text, f"deterministic:build_form_{form['subject']}")
     _ai_supervisor_history[sid] = (_ai_supervisor_history.get(sid, []) + [{"question": req.question, "answer": text, "route": response.route}])[-4:]

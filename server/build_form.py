@@ -4,10 +4,10 @@ from __future__ import annotations
 import difflib
 import re
 
-from server import flavours
+from server import flavours, period
 from server.question_form import MAX_QUESTION_CHARS, Reading
 
-DEFAULTS = {"subject": "all", "operation": "list", "change": None, "chosen": True, "tag": None, "release": None, "flavour": None, "arch": []}
+DEFAULTS = {"subject": "all", "operation": "list", "change": None, "chosen": True, "tag": None, "release": None, "flavour": None, "arch": [], "period": None}
 
 # the words of a plain question about what fails in a build; any other word may change what is asked
 _VOCABULARY = frozenset("""
@@ -64,8 +64,8 @@ def scope(question: str) -> dict | None:
 
 def _without_scope(question: str) -> str:
     rest = _RELEASE_RE.sub(" ", _ARCH_RE.sub(" ", TAG_RE.sub(" ", question)))
-    for flavour in flavours.names():
-        rest = re.sub(rf"(?<![\w-]){flavour}(?![\w-])", " ", rest, flags=0 if flavours.is_word_like(flavour) else re.IGNORECASE)
+    for flavour in flavours.mentioned(rest):
+        rest = re.sub(rf"(?<![\w-]){re.escape(flavour)}(?![\w-])", " ", rest, flags=re.IGNORECASE)
     return rest
 
 
@@ -81,7 +81,20 @@ def unknown_words(question: str) -> list[str]:
 def names_build(question: str) -> bool:
     """False when only the conversation says which build is meant."""
     named = scope(question)
-    return bool(named and any(named.values())) or bool(re.search(r"\b(?:lat\w*st|lates|last|newest|current\w*|now|most\s+recent)\b", question, re.IGNORECASE))
+    return (bool(named and any(named.values())) or bool(re.search(r"\b(?:lat\w*st|lates|last|newest|current\w*|now|most\s+recent)\b", question, re.IGNORECASE))
+            or period.read(question).period is not None)
+
+
+def _period(question: str) -> tuple[dict | None, str, str | None]:
+    """(the period as form values, the question without its period words, why the question can't be read)."""
+    found = period.read(question)
+    if found.unread:
+        return None, question, f"time words not read: {' '.join(found.unread)}"
+    if not found.period:
+        return None, question, None
+    p = found.period
+    return ({"start": p.start.isoformat(), "end": p.end.isoformat(), "label": p.label(), "words": p.words},
+            re.sub(re.escape(p.words), " ", question, count=1, flags=re.IGNORECASE), None)
 
 
 def _change(question: str) -> str | None:
@@ -101,6 +114,8 @@ def read_continued(question: str, before: dict) -> Reading:
     """A question after a build answer that names no build of its own: the same build, with what the question changes."""
     if "\n" in question.strip() or len(question) > MAX_QUESTION_CHARS:
         return Reading("other", reason="pasted text")
+    if period.read(question).period or period.read(question).unread:
+        return Reading("other", reason="a period in a follow-up")
     plain = re.sub(r"^\W*(?:ok(?:ay)?\W+)?(?:and|so|then|but)\b", " ", question, flags=re.IGNORECASE)
     unknown = [w for w in unknown_words(plain) if w not in _CONTEXT_WORDS]
     named, (subject, count), change = scope(question), _subject(question), _change(question)
@@ -127,7 +142,12 @@ def read_continued(question: str, before: dict) -> Reading:
 
 def read(question: str) -> Reading:
     """A form only when every word of the question is understood."""
-    if "\n" in question.strip() or len(question) > MAX_QUESTION_CHARS or not (_STATE_RE.search(_without_scope(question)) or _change(question)):
+    if "\n" in question.strip() or len(question) > MAX_QUESTION_CHARS:
+        return Reading("other", reason="not about failures")
+    asked_period, question, unclear = _period(question)
+    if unclear:
+        return Reading("other", reason=unclear)
+    if not (_STATE_RE.search(_without_scope(question)) or _change(question)):
         return Reading("other", reason="not about failures")
     if _NOT_PLAIN_RE.search(_without_scope(question)):
         return Reading("other", reason="not a plain question")
@@ -144,7 +164,17 @@ def read(question: str) -> Reading:
         return Reading("other", reason="a count of what?")
     if not change and re.search(r"\b(?:compared?|previous|earlier|anymore)\b", question, re.IGNORECASE) or change and re.search(r"\bnew\s+(?:ib|build|release|relvals?|workflows?|tests?|unit)\b", question, re.IGNORECASE):
         return Reading("other", reason="a comparison")
-    return Reading("form", form={**DEFAULTS, **named, "subject": subject or "all", "operation": "count" if count else "list", "change": change, "chosen": not named["tag"]})
+    if asked_period and (named["tag"] or change):
+        return Reading("other", reason="a period with " + ("a named build" if named["tag"] else "new or fixed"))
+    return Reading("form", form={**DEFAULTS, **named, "subject": subject or "all", "operation": "count" if count else "list", "change": change, "chosen": not named["tag"],
+                                 "period": asked_period})
+
+
+def describe_period(form: dict, release: str) -> str:
+    what = {"relvals": "failing RelVals", "unit_tests": "failing unit tests", "compilation": "build errors", "all": "everything that fails"}[form["subject"]]
+    builds = f"{form['flavour']} builds" if form["flavour"] else "primary builds"
+    return (f"{what} in the {builds} of CMSSW_{release}, {form['period']['label']}, "
+            + (", ".join(form["arch"]) if form["arch"] else "all architectures"))
 
 
 def describe(form: dict, tag: str) -> str:

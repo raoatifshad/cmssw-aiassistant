@@ -4,10 +4,11 @@ from __future__ import annotations
 from datetime import datetime, timezone
 
 from graph.tools import _run_query
-from server.build_form import describe
+from server.build_form import describe, describe_period
 
 LISTED = 15
 OLD_DAYS = 4
+PERIOD_ROWS = 40
 _RESULTS = """
 OPTIONAL MATCH (ib)-[:RAN_RELVAL]->(r:RelVal)
 WITH ib, count(r) AS relvals, sum(CASE WHEN r.status = 'DAS_ERROR' THEN 1 ELSE 0 END) AS das,
@@ -140,8 +141,68 @@ def _age_note(form: dict, tag: str) -> list[str]:
     return [f"**This is the newest one with results, and it is {days} days old.**", ""] if not form["tag"] and days >= OLD_DAYS else []
 
 
-def answer(form: dict) -> tuple[str, str] | None:
-    """(text, the build it is about); None when the build or architecture isn't known."""
+def _stamp(iso: str) -> str:
+    """A period bound as the timestamp at the end of an IB tag (CERN time)."""
+    return datetime.fromisoformat(iso).strftime("%Y-%m-%d-%H%M")
+
+
+def _period_release(form: dict) -> str | None:
+    """The release series asked about, or the newest one with builds in scope in the period."""
+    if form["release"]:
+        return form["release"]
+    rows = _run_query(
+        f"MATCH (ib:IB) WHERE ($flavour IS NULL AND ib.variant IS NULL OR toLower(ib.variant) = toLower($flavour)) AND all(a IN $arch WHERE ib.arch CONTAINS a) "
+        f"AND right(ib.tag, 15) >= $start AND right(ib.tag, 15) < $end AND {_HAS[form['subject']]} "
+        "RETURN split(ib.tag, '_')[1] + '_' + split(ib.tag, '_')[2] AS release ORDER BY toInteger(split(ib.tag, '_')[1]) DESC, toInteger(split(ib.tag, '_')[2]) DESC LIMIT 1",
+        {"flavour": form["flavour"], "arch": form["arch"], "start": _stamp(form["period"]["start"]), "end": _stamp(form["period"]["end"])})
+    return rows[0]["release"] if rows else None
+
+
+_WITH = {"compilation": "with build errors", "unit_tests": "with failing unit tests",
+         "relvals": "with failing RelVals (DAS errors counted, as on the IB dashboard)", "all": "with failures (DAS errors counted, as on the IB dashboard)"}
+
+
+def _period_answer(form: dict) -> tuple[str, str] | None:
+    """Every build in scope in the period, one row per build and architecture; None when the data doesn't reach back to its start."""
+    start, end = _stamp(form["period"]["start"]), _stamp(form["period"]["end"])
+    oldest = _run_query(f"MATCH (ib:IB) WHERE {_HAS[form['subject']]} RETURN min(right(ib.tag, 15)) AS oldest", {})
+    if not oldest or not oldest[0]["oldest"] or oldest[0]["oldest"] > start:
+        print(f"build form period: not answered, the results start {oldest[0]['oldest'] if oldest else None}, asked from {start}")
+        return None
+    release = _period_release(form)
+    if not release:
+        print(f"build form period: no {form['flavour'] or 'primary'} builds with {form['subject']} results from {start} to {end}")
+        return None
+    rows = _run_query(
+        f"MATCH (ib:IB) WHERE ($flavour IS NULL AND ib.variant IS NULL OR toLower(ib.variant) = toLower($flavour)) AND all(a IN $arch WHERE ib.arch CONTAINS a) "
+        f"AND ib.tag STARTS WITH 'CMSSW_' + $release + '_' AND right(ib.tag, 15) >= $start AND right(ib.tag, 15) < $end AND {_HAS[form['subject']]} {_RESULTS}",
+        {"flavour": form["flavour"], "arch": form["arch"], "release": release, "start": start, "end": end})
+    if not rows:
+        print(f"build form period: no builds of CMSSW_{release} in scope from {start} to {end}")
+        return None   # no data is never said as "nothing fails"
+    rows.sort(key=lambda r: (r["tag"][-15:], r["arch"]), reverse=True)
+    print(f"build form period: flavour={form['flavour']} release={release} arch={form['arch']} subject={form['subject']} from {start} to {end}: {len(rows)} builds")
+    subject = form["subject"]
+    bad = [r for r in rows if r["built"] == "error" and subject in ("compilation", "all")
+           or (r["failed"] + r["das"]) and subject in ("relvals", "all") or r["units_failed"] and subject in ("unit_tests", "all")]
+    builds, bad_builds = len({r["tag"] for r in rows}), len({r["tag"] for r in bad})
+    lines = [f"_Understood as: {describe_period(form, release)}_", "",
+             f"**{builds} build{'s' if builds != 1 else ''}** in this period, **{bad_builds}** {_WITH[subject]}."]
+    shown = bad if len(rows) > PERIOD_ROWS else rows
+    if shown:
+        lines += ["", f"| Build | Architecture | {' | '.join(_HEAD[subject])} |", "| --- | --- |" + " --- |" * len(_HEAD[subject])]
+        lines += [f"| `{r['tag']}` | `{r['arch']}` | {' | '.join(_cells(r, subject))} |" for r in shown[:PERIOD_ROWS]]
+        if len(shown) > PERIOD_ROWS:
+            lines.append(f"\nThe newest {PERIOD_ROWS} of {len(shown)} rows with failures; ask for a shorter period or one architecture for the rest.")
+        elif shown is bad:
+            lines.append("\nOnly the builds with failures are listed.")
+    return "\n".join(lines), None
+
+
+def answer(form: dict) -> tuple[str, str | None] | None:
+    """(text, the build it is about, None for a period); None when the build or architecture isn't known."""
+    if form.get("period"):
+        return _period_answer(form)
     tag = form["tag"] or _newest(form)
     if not tag:
         return None

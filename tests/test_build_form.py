@@ -25,9 +25,9 @@ class ReadTests(unittest.TestCase):
 
     def test_anything_more_special_is_left_alone(self):
         for question in (f"give me the workflows NOT failing in {TAG}", f"which relvals didn't fail in {TAG}", "is testVolumes failing?", "does it fail in 12_4?", "why is 539.0 failing", "any problems in IOPool?",
-                         "which architecture has the most failures in the latest IB?", "delete the failing relvals", "what failed yesterday", "is there a new IB", "new relvals in the latest IB", "ok thanks", "what is the latest IB",
+                         "which architecture has the most failures in the latest IB?", "delete the failing relvals", "is there a new IB", "new relvals in the latest IB", "ok thanks", "what is the latest IB",
                          "and unit tests?", "is that test failing now?", "failures in 20_1 and 17_0", "compare the last two builds", "build warnings in the latest IB",
-                         "failures in the last 3 builds", "is there an issue about failing relvals", "what's the error?", "what is failing only on el10?", "which relvals fail on all architectures in the latest IB?", "tell me a joke about compilers", "what failed in August?", "failed relvals\nin the latest IB"):
+                         "failures in the last 3 builds", "is there an issue about failing relvals", "what's the error?", "what is failing only on el10?", "which relvals fail on all architectures in the latest IB?", "tell me a joke about compilers", "failed relvals\nin the latest IB"):
             self.assertNotEqual(bf.read(question).kind, "form", question)
 
 
