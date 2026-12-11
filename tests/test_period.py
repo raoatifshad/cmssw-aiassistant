@@ -30,12 +30,21 @@ class PeriodTests(unittest.TestCase):
     def test_dates(self):
         self.assertEqual(label("failures on 2026-12-08"), "2026-12-08 (CERN time)")
         self.assertEqual(label("since 5 dec"), "2026-12-05 00:00 to 2026-12-11 16:20 (CERN time)")
-        self.assertEqual(label("between 1.12 and 4.12"), "2026-12-01 to 2026-12-04 (CERN time)")
+        self.assertEqual(label("between 1/12 and 4/12"), "2026-12-01 to 2026-12-04 (CERN time)")
         self.assertEqual(label("from 2026-10-26 to 2026-11-04"), "2026-10-26 to 2026-11-04 (CERN time)")
         self.assertIsNone(label("what failed in CMSSW_20_1_X_2026-12-10-2300?"))  # a build, not a period
         self.assertIsNone(label("is 7.5 still failing in 20_1?"))                  # a workflow
         self.assertIsNone(label("why does 136.731 fail?"))
-        self.assertEqual(label("what failed on 5.12?"), "2026-12-05 (CERN time)")
+        self.assertEqual(label("what failed on 5.12.2026?"), "2026-12-05 (CERN time)")
+        self.assertEqual(label("what failed on 5/12?"), "2026-12-05 (CERN time)")
+        for workflow in ("on 5.1", "what failed on 7.12?", "since 7.5", "between 1.1 and 2.1"):
+            self.assertIsNone(label(workflow), workflow)
+
+    def test_words_that_start_like_a_month_are_no_month(self):
+        for question in ("errors in separate builds", "failures in decay modules", "the marked ones", "junction"):
+            self.assertIsNone(label(question), question)
+        self.assertEqual(label("since sept 3"), "2026-09-03 00:00 to 2026-12-11 16:20 (CERN time)")
+        self.assertEqual(label("failures in march"), "2026-03-01 to 2026-03-31 (CERN time)")
 
     def test_time_words_not_read_are_reported(self):
         self.assertEqual(period.read("failures last fortnight", NOW).unread, ["fortnight"])

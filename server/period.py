@@ -17,8 +17,10 @@ _MONTHS = ("january", "february", "march", "april", "may", "june", "july", "augu
 _NUMBERS = {"one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7, "ten": 10, "a": 1, "an": 1}
 _N = r"(\d{1,3}|one|two|three|four|five|six|seven|ten|a|an)"
 _DAY_RE = r"(mon|tues?|wed(?:nes)?|thu(?:rs?)?|fri|sat(?:ur)?|sun)(?:day)?"
-_MONTH_RE = r"(jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*"
-_DATE_RE = r"(20\d\d-\d\d-\d\d|\d{1,2}[./]\d{1,2}(?:[./]20\d\d)?|\d{1,2}\s+" + _MONTH_RE + r"|" + _MONTH_RE + r"\s+\d{1,2})"
+_MONTH_RE = (r"(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sept?(?:ember)?|oct(?:ober)?|nov(?:ember)?"
+             r"|dec(?:ember)?)\b")
+# "5.12" alone is a workflow number: a day.month date needs its year, or a slash
+_DATE_RE = r"(20\d\d-\d\d-\d\d|\d{1,2}\.\d{1,2}\.20\d\d|\d{1,2}/\d{1,2}(?:/20\d\d)?|\d{1,2}\s+" + _MONTH_RE + r"|" + _MONTH_RE + r"\s+\d{1,2})"
 # words that say something about time; whatever of them is not read leaves the period unread
 _TIME_WORD_RE = re.compile(
     r"\b(?:yesterday|today|tonight|tomorrow|week|weeks|weekend|month|months|fortnight|year|days?|hours?|ago|since|until|till|"
