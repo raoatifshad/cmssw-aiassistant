@@ -1150,6 +1150,7 @@ class FeedbackRequest(BaseModel):
     verdict: Literal["correct", "incorrect"]
     corrected_answer: str | None = None
     ib_tag: str | None = None
+    session_id: str | None = None   # links the feedback to the stored answer and its route
 
 
 # "lastest" (found live) is a common enough typo/blend of "last" and
@@ -24250,6 +24251,13 @@ def record_feedback(req: FeedbackRequest):
                 verification=verification,
                 verification_method=verification_method,
             )
+            if req.session_id:
+                session.run(
+                    "MATCH (feedback:UserFeedback {feedback_id:$feedback_id}) SET feedback.session_id = $sid "
+                    "WITH feedback MATCH (:ChatSession {session_id:$sid})-[:HAS_TURN]->(turn:ChatTurn {role:'assistant'}) WHERE turn.content = $answer "
+                    "WITH feedback, turn ORDER BY turn.turn_order DESC LIMIT 1 "
+                    "SET feedback.route = turn.route CREATE (feedback)-[:ON_TURN]->(turn)",
+                    feedback_id=feedback_id, sid=req.session_id, answer=req.answer)
             concept_id = _maybe_create_concept(
                 session, feedback_id, req.question, req.verdict, req.corrected_answer, status, verification_method
             )
