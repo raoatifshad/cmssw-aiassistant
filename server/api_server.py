@@ -14140,9 +14140,9 @@ def _open_issues_naming_workflow(workflow_id: str, limit: int = 3) -> list[dict]
     except Exception as exc:
         print(f"WARNING: open issues for {workflow_id} not searched: {exc}")
         return []
-    word = r"(?:workflows?|wfs?|relvals?|matrix|-l)"
-    near = re.compile(rf"\b{word}\b[^\n]{{0,60}}{exact}|{exact}[^\n]{{0,15}}\b{word}\b", re.IGNORECASE)
-    about = re.compile(rf"\b{word}\b", re.IGNORECASE)
+    word = r"(?:\b(?:workflows?|wfs?|relvals?)\b|matrix|(?<![\w-])-l\b)"   # "runTheMatrix.py -l 12834.0"
+    near = re.compile(rf"{word}[^\n]{{0,60}}{exact}|{exact}[^\n]{{0,15}}{word}", re.IGNORECASE)
+    about = re.compile(word, re.IGNORECASE)
     found = [r for r in rows if (re.search(exact, r["title"] or "") or re.search(exact, r["body"] or ""))
              and (about.search(r["title"] or "") or near.search(r["title"] or "") or near.search(r["body"] or ""))]
     return [{"number": r["number"], "title": r["title"]} for r in found][:limit]

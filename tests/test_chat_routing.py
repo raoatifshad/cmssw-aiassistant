@@ -5671,6 +5671,10 @@ class WorkflowWhyNamesOpenIssueTests(unittest.TestCase):
                       5: "ROOT 1.0 release", 6: "RelVal 1.0_ProdMinBias fails: log in 1.0_ProdMinBias/step1.log"})
         with patch.object(a, "_run_query", side_effect=run):
             self.assertEqual([r["number"] for r in a._open_issues_naming_workflow("1.0")], [6, 3])
+        texts.clear()
+        texts.update({7: "DAS: run with runTheMatrix.py -l 12834.0 -j 8", 8: "Other: runTheMatrix.py -l 136.731,12834.0", 9: "Other: 12834.0 GeV"})
+        with patch.object(a, "_run_query", side_effect=run):
+            self.assertEqual([r["number"] for r in a._open_issues_naming_workflow("12834.0")], [8, 7])
             self.assertEqual(a._open_issues_naming_workflow("25.0"), [])
 
 class WorkflowHistoryLineTests(unittest.TestCase):
