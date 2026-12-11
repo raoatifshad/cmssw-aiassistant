@@ -86,6 +86,10 @@ NODES:
         fetched live. Background/procedural knowledge, not a fact about any
         specific IB -- searched via search_shifter_docs(), never query_graph
         directly (it's indexed by a fulltext index, not a property match).
+    (:IBQueue {id, queue, series, flavour, arch, cmsdist_tag, release_branch, build_opts, build_day,
+               build_hour, additional_tests, disabled, ib_only, no_ib, source_commit})
+        — one line of cms-bot's config.map: how an IB queue is configured (flavour is null for
+        the primary queue; build_day 0 = Sunday). Configuration, not results.
     (:ImportState {source_id, content_hash, source_type, source_path, last_ingested_at})
     (:TestLogRun {key, ib_key, ib_tag, arch, suite, run_variant, queue, server_path, total, passed,
         failed, other, passed_tests, failed_tests, other_tests, failed_details, scanned_at, scanner_version, zip_size,

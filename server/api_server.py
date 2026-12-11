@@ -12019,40 +12019,42 @@ def _exit_code_meaning_answer(question: str) -> str | None:
     return "\n".join(lines)
 
 
-# Static reference: what each CMSSW_20_1 sub-IB flavour is, from cms-bot's
-# config.map (github.com/cms-sw/cms-bot/blob/master/config.map, checked
-# 2026-10-06) -- the file that defines every IB queue's CMSDIST branch and
-# BUILD_OPTS. Only expansions the config itself makes unambiguous are spelled
-# out; everything else quotes the configured branch/options verbatim. Not IB
-# results data -- background for "what does ASAN mean" questions, which the
-# shifter docs don't cover (found live 2026-10-06: "what is a sub-IB and what
-# does ASAN mean" got the generic "couldn't match" menu).
-_IB_VARIANT_GLOSSARY = {
-    "ASAN": "AddressSanitizer build (memory-error detection); CMSDIST `IB/CMSSW_20_1_X/master`, BUILD_OPTS `no-lto,estats`; not built every day",
-    "UBSAN": "UndefinedBehaviorSanitizer build; CMSDIST `IB/CMSSW_20_1_X/master`, BUILD_OPTS `no-lto,estats`; not built every day",
-    "DBG": "debug build; CMSDIST `IB/CMSSW_20_1_X/master`; not built every day",
-    "NONLTO": "built without link-time optimisation; BUILD_OPTS `no-lto,microarchs:x86-64-v2,estats`",
-    "CLANG": "built with the Clang compiler; CMSDIST `IB/CMSSW_20_1_X/clang`, BUILD_OPTS `no-lto,estats`",
-    "DEVEL": "development branch of the externals/toolchain; CMSDIST `IB/CMSSW_20_1_X/devel`, BUILD_OPTS `warnings,microarchs:x86-64-v2,estats`",
-    "MULTIARCHS": "micro-architecture build; BUILD_OPTS `microarchs:x86-64-v2,estats`",
-    "MULTIARCHSV4": "micro-architecture build targeting x86-64-v4; BUILD_OPTS `microarchs:x86-64-v4,estats`; not built every day",
-    "ROOT6": "built against ROOT's development branch; CMSDIST `IB/CMSSW_20_1_X/rootmaster`",
-    "ROOT640": "built against ROOT 6.40; CMSDIST `IB/CMSSW_20_1_X/root640`",
-    "GEANT4": "Geant4 variant; CMSDIST `IB/CMSSW_20_1_X/g4`, BUILD_OPTS `no-vecgeom,estats`",
-    "G4VECGEOM": "Geant4 with VecGeom; CMSDIST `IB/CMSSW_20_1_X/g4`",
-    "G4ADEPT": "Geant4 AdePT variant; CMSDIST `IB/CMSSW_20_1_X/g4adept`, BUILD_OPTS `no-biglib,no-lto,estats`",
-    "CUDART": "CUDA-runtime variant; CMSDIST `IB/CMSSW_20_1_X/cudart`",
-    "PY314": "built with Python 3.14; CMSDIST `IB/CMSSW_20_1_X/py314`, 11:00 builds only",
-    "CPP23": "built as C++23; BUILD_OPTS `cpp23,without:cuda,...`, 11:00 builds only",
-    "CXXMODULE": "C++-modules build; CMSDIST `IB/CMSSW_20_1_X/rootmodule`",
-    # found 2026-11-03: these four have IBs in the graph but were unknown here, so "the
-    # ROOT642 IB" was answered for the whole primary IB
-    "ROOT642": "built against ROOT 6.42 (newer than the cms-bot `config.map` copy used here, so no queue "
-               "details)",
-    "EVTGEN3": "EvtGen 3 variant; CMSDIST `IB/CMSSW_20_1_X/evtgen3`, Sunday and Wednesday 23:00 builds",
-    "TF": "TensorFlow variant; CMSDIST `IB/CMSSW_20_1_X/tf`, with GPU RelVals; 11:00 builds on Mon/Wed/Fri",
-    "ROCK": "AMD ROCm (TheRock) variant; CMSDIST `IB/CMSSW_20_1_X/therockrocm`, with GPU RelVals",
-}
+_CONFIG_MAP_DAYS = ("Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday")
+
+
+def _glossary_names() -> list[str]:
+    return sorted(set(flavours.MEANINGS) | set(_variant_names()), key=len, reverse=True)
+
+
+def _series_key(series: str) -> tuple[int, ...]:
+    return tuple(int(n) for n in re.findall(r"\d+", series))
+
+
+def _queue_schedule(row: dict) -> str:
+    days = [_CONFIG_MAP_DAYS[int(d)] for d in (row.get("build_day") or "").split(",") if d.strip().isdigit() and int(d) < 7]
+    hours = [f"{int(h):02d}:00" for h in (row.get("build_hour") or "").split(",") if h.strip().isdigit()]
+    text = ", ".join(days) if days else "every day"
+    return text + (" at " + " and ".join(hours) if hours else "")
+
+
+def _queue_line(row: dict) -> str:
+    parts = [f"CMSDIST `{row['cmsdist_tag']}`" if row.get("cmsdist_tag") else None,
+             f"options `{row['build_opts']}`" if row.get("build_opts") else None,
+             f"extra tests `{row['additional_tests']}`" if row.get("additional_tests") else None]
+    return f"`{row['arch']}` (" + ", ".join(p for p in parts if p) + ")"
+
+
+def _flavour_queues_text(rows: list[dict]) -> str:
+    """The newest release series' config.map lines of one flavour, e.g. 'CMSSW_20_1: `el9_amd64_gcc14` (...); Monday at 23:00'."""
+    enabled = [r for r in rows if not r.get("disabled")]
+    pool = enabled or rows
+    series = max((r["series"] for r in pool), key=_series_key)
+    lines = sorted((r for r in pool if r["series"] == series), key=lambda r: r["arch"])
+    schedules = sorted({_queue_schedule(r) for r in lines})
+    text = f"{series}: " + ", ".join(_queue_line(r) for r in lines) + "; built " + "; ".join(schedules)
+    return text + ("; disabled in config.map" if not enabled else "")
+
+
 _IB_VARIANT_QUESTION_RE = re.compile(
     r"\b(?:what(?:'s| is| are| does)|mean(?:s|ing)?|stand\s+for|explain|difference|definition)\b", re.IGNORECASE
 )
@@ -12660,7 +12662,7 @@ def _basic_term_answer(question: str) -> str | None:
 def _ib_variant_glossary_answer(question: str) -> str | None:
     if not _IB_VARIANT_QUESTION_RE.search(question):
         return None
-    named = [v for v in _IB_VARIANT_GLOSSARY if re.search(rf"(?<![A-Za-z0-9]){v}(?![A-Za-z0-9])", question)]
+    named = [v for v in _glossary_names() if re.search(rf"(?<![A-Za-z0-9]){v}(?![A-Za-z0-9])", question)]
     asks_sub_ib = re.search(r"\bsub[\s-]*ibs?\b|\b(?:ib\s+)?(?:variants?|flavou?rs?)\b", question, re.IGNORECASE)
     if not named and not asks_sub_ib:
         return None
@@ -12676,12 +12678,31 @@ def _ib_variant_glossary_answer(question: str) -> str | None:
             "flavour of primary IB `CMSSW_20_1_X_2026-10-05-2300`. Each has its own build, RelVal and unit-test "
             "results (never merged into the primary's numbers), and several flavours are not built every day."
         )
-    for variant in named or sorted(_IB_VARIANT_GLOSSARY):
-        lines.append(f"- **{variant}**: {_IB_VARIANT_GLOSSARY[variant]}.")
-    lines.append(
-        "\nSource: cms-bot `config.map` (the IB queue definitions), as of 2026-10-06 -- background reference, not "
-        "imported IB results."
-    )
+    found = flavours.queues(sorted(set(named) or set(_glossary_names())))
+    rows = found or []
+    by_flavour: dict[str, list[dict]] = {}
+    for row in rows:
+        by_flavour.setdefault(row["flavour"], []).append(row)
+    if named:
+        shown = sorted(named)
+    elif by_flavour:
+        newest = max((r["series"] for r in rows if not r.get("disabled")), key=_series_key, default=None)
+        shown = sorted(f for f, rs in by_flavour.items() if any(r["series"] == newest and not r.get("disabled") for r in rs))
+    else:
+        shown = sorted(flavours.MEANINGS)
+    for variant in shown:
+        meaning = flavours.MEANINGS.get(variant)
+        if variant in by_flavour:
+            details = _flavour_queues_text(by_flavour[variant])
+        else:
+            details = "not in cms-bot's `config.map` now" if found is not None else None
+        lines.append(f"- **{variant}**: " + ("; ".join(p for p in (meaning, details) if p) or "no short meaning written down") + ".")
+    commit = next((r.get("source_commit") for r in rows if r.get("source_commit")), None)
+    if found is not None:
+        lines.append(f"\nBuild settings: cms-bot `config.map` (the IB queue definitions{', commit ' + commit if commit else ''}). "
+                     "The short meanings are written by hand. Background reference, not imported IB results.")
+    else:
+        lines.append("\nBuild settings from cms-bot `config.map` could not be read right now; the short meanings are written by hand.")
     return "\n".join(lines)
 
 
@@ -13249,18 +13270,18 @@ def _with_variant_ib_context(question: str) -> str:
         if tag:
             return f"{question} {tag}"
     match = re.search(
-        r"(?<![A-Za-z0-9])(" + "|".join(sorted(_IB_VARIANT_GLOSSARY, key=len, reverse=True)) + r")(?![A-Za-z0-9])"
+        r"(?<![A-Za-z0-9])(" + "|".join(_glossary_names()) + r")(?![A-Za-z0-9])"
         r"(?i:\s+(?:sub[\s-]*)?(?:ibs?|builds?|variant|flavou?r|latest|newest)|\b[^?!]{0,30}\b(?:latest|newest)\s+(?:build|ib|release)\b)",
         question,
     ) or re.search(
         # "MULTIARCHSV4 latest relval failures" answered for the primary IB, "NONLTO warnings in the
         # latest build?" dead-ended (found 2026-11-04)
-        r"(?i:\b(?:latest|newest)\s+)(" + "|".join(sorted(_IB_VARIANT_GLOSSARY, key=len, reverse=True)) + r")(?![A-Za-z0-9])",
+        r"(?i:\b(?:latest|newest)\s+)(" + "|".join(_glossary_names()) + r")(?![A-Za-z0-9])",
         question,
     ) or (not re.search(r"(?<![\d.])\d{1,8}\.\d{1,7}(?![\d.])", question) and re.search(
         # "how many unit tests failed in ASAN?" (found 2026-11-03: every variant was listed);
         # not "is 539.0 failing only in ASAN?" -- that is about the workflow, everywhere
-        r"(?i:\b(?:in|for|on)\s+(?:the\s+)?)(" + "|".join(sorted(_IB_VARIANT_GLOSSARY, key=len, reverse=True)) + r")"
+        r"(?i:\b(?:in|for|on)\s+(?:the\s+)?)(" + "|".join(_glossary_names()) + r")"
         r"(?![A-Za-z0-9_])\s*[?.!]*\s*$",
         question,
     ))

@@ -1,4 +1,5 @@
-"""IB flavour names (the part between the release and _X_ in a sub-IB tag), read from the imported builds."""
+"""IB flavour names (the part between the release and _X_ in a sub-IB tag), read from the imported builds
+and from cms-bot's config.map (IBQueue nodes); what each flavour means; its config.map lines."""
 from __future__ import annotations
 
 import re
@@ -13,9 +14,35 @@ KNOWN = ("ASAN", "UBSAN", "CLANG", "CPP23", "CUDART", "DBG", "DEVEL", "EVTGEN3",
 # also ordinary or CMS words: only a flavour when written exactly like this
 WRITTEN_AS_IS = frozenset({"HI", "HLT", "TF", "ROCK", "GEANT4"})
 
+# what a name means; config.map has only the build settings, not this
+MEANINGS = {
+    "ASAN": "AddressSanitizer build (memory-error detection)",
+    "UBSAN": "UndefinedBehaviorSanitizer build",
+    "DBG": "debug build",
+    "NONLTO": "built without link-time optimisation",
+    "CLANG": "built with the Clang compiler",
+    "DEVEL": "development branch of the externals/toolchain",
+    "MULTIARCHS": "micro-architecture build",
+    "MULTIARCHSV4": "micro-architecture build targeting x86-64-v4",
+    "ROOT6": "built against ROOT's development branch",
+    "ROOT640": "built against ROOT 6.40",
+    "ROOT642": "built against ROOT 6.42",
+    "GEANT4": "Geant4 variant",
+    "G4VECGEOM": "Geant4 with VecGeom",
+    "G4ADEPT": "Geant4 AdePT variant",
+    "CUDART": "CUDA-runtime variant",
+    "PY314": "built with Python 3.14",
+    "CPP23": "built as C++23",
+    "CXXMODULE": "C++-modules build",
+    "EVTGEN3": "EvtGen 3 variant",
+    "TF": "TensorFlow variant",
+    "ROCK": "AMD ROCm (TheRock) variant",
+}
+
 REFRESH_S = 600
 READ_LIMIT_S = 2.0
 _TAG_RE = re.compile(r"^CMSSW_\d+_\d+_([A-Za-z][A-Za-z0-9]{1,19})_X_\d{4}-\d\d-\d\d-\d{4}$")
+_NAME_RE = re.compile(r"[A-Za-z][A-Za-z0-9]{1,19}")
 
 _lock = threading.Lock()
 _cache: dict = {"names": KNOWN, "at": None}
@@ -27,9 +54,34 @@ def _read() -> set[str]:
     driver = get_driver()
     try:
         with driver.session() as session:
-            return {m.group(1) for row in session.run("MATCH (ib:IB) RETURN DISTINCT ib.tag AS tag") if (m := _TAG_RE.match(row["tag"] or ""))}
+            found = {m.group(1) for row in session.run("MATCH (ib:IB) RETURN DISTINCT ib.tag AS tag") if (m := _TAG_RE.match(row["tag"] or ""))}
+            found |= {row["flavour"] for row in session.run(
+                "MATCH (q:IBQueue) WHERE q.flavour IS NOT NULL AND NOT coalesce(q.disabled, false) RETURN DISTINCT q.flavour AS flavour")
+                if _NAME_RE.fullmatch(row["flavour"] or "")}
+            return found
     finally:
         driver.close()
+
+
+def _read_queues(names: list[str]) -> list[dict] | None:
+    from neo4j_conn import get_driver
+    driver = get_driver()
+    try:
+        with driver.session() as session:
+            rows = [dict(r["q"]) for r in session.run("MATCH (q:IBQueue) WHERE q.flavour IN $names RETURN q", names=names)]
+            if not rows and not session.run("MATCH (q:IBQueue) RETURN count(q) > 0 AS any").single()["any"]:
+                return None   # config.map not imported yet
+            return rows
+    finally:
+        driver.close()
+
+
+def queues(names: list[str]) -> list[dict] | None:
+    """The config.map lines of these flavours; None when config.map can't be read in time or isn't imported."""
+    try:
+        return _pool.submit(_read_queues, list(names)).result(timeout=READ_LIMIT_S)
+    except (FutureTimeout, Exception):
+        return None
 
 
 def names() -> tuple[str, ...]:

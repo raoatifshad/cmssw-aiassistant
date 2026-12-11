@@ -41,7 +41,7 @@ class FlavourNamesTests(unittest.TestCase):
         with patch.object(flavours, "_read", return_value={"ROOT644"}):
             self.assertIn("ROOT644", flavours.names())
 
-    def test_only_well_formed_tags_give_names(self):
+    def test_only_well_formed_tags_and_queues_give_names(self):
         tags = ["CMSSW_20_1_ROOT644_X_2026-12-10-1100", "CMSSW_20_1_X_2026-12-10-1100", "CMSSW_20_1_A-B_X_2026-12-10-1100", "junk", None]
 
         class Session:
@@ -52,6 +52,8 @@ class FlavourNamesTests(unittest.TestCase):
                 return False
 
             def run(self, cypher):
+                if "IBQueue" in cypher:
+                    return [{"flavour": f} for f in ("CXXMODULE", "A-B", None)]
                 return [{"tag": t} for t in tags]
 
         class Driver:
@@ -62,7 +64,7 @@ class FlavourNamesTests(unittest.TestCase):
                 pass
 
         with patch("neo4j_conn.get_driver", return_value=Driver()):
-            self.assertEqual(flavours._read(), {"ROOT644"})
+            self.assertEqual(flavours._read(), {"ROOT644", "CXXMODULE"})
 
     def test_word_like_names(self):
         self.assertTrue(flavours.is_word_like("HI"))
