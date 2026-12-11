@@ -5742,3 +5742,31 @@ class SearchStatusTests(unittest.TestCase):
         with patch.object(a, "get_driver", return_value=Driver()), patch.object(a, "_github_export_note", return_value="x"):
             a._open_issue_answer("is there an open issue about FileInPath?", None, "38551.85")
         self.assertNotIn("38551.85", searched["terms"])
+
+
+class RejectedAnswerKeepsWorkflowTests(unittest.TestCase):
+    """When the AI check rejects a follow-up's answer, the next try stays about the workflow the conversation is about."""
+
+    def test_a_known_question_without_the_workflow_is_not_used(self):
+        from server import api_server as a
+        a._last_workflow_contexts["s-reject"] = "38551.85"
+        first = a.ChatResponse(answer="PR evidence matching `38551.85`: ...", session_id="s-reject", route="capability:pr_evidence", citations=[], github_matches=None, actions=[])
+        req = a.ChatRequest(question="is there any PR or issue open?", session_id="s-reject")
+        chat = unittest.mock.MagicMock(return_value=a.ChatResponse(answer="The newest Issue is #52723 about 38634.99", session_id="s-reject",
+                                                                   route="deterministic:latest_issue", citations=[], github_matches=None, actions=[]))
+        with patch.object(a, "_ai_judged", return_value={"fits": False, "problem": "lists a merged PR"}), \
+                patch.object(a, "_ai_routed", return_value={"standalone": req.question, "known": "latest open issue"}), \
+                patch.object(a, "_known_question_invents", return_value=False), patch.object(a, "_chat", chat), \
+                patch.object(a, "_ai_investigated", side_effect=RuntimeError("no AI here")):
+            final, _ = a._ai_supervise(req, first, "s-reject", [])
+        self.assertNotIn("latest open issue", [c.args[0].question for c in chat.call_args_list])
+        self.assertIn("38551.85", final.answer)
+        a._last_workflow_contexts.pop("s-reject", None)
+
+    def test_a_question_with_its_own_subject_is_not_bound_to_the_old_workflow(self):
+        from server import api_server as a
+        a._last_workflow_contexts["s-own"] = "38551.85"
+        self.assertEqual(a._conversation_workflow("any open issue?", "s-own"), "38551.85")
+        self.assertIsNone(a._conversation_workflow("is issue #52723 still open?", "s-own"))
+        self.assertIsNone(a._conversation_workflow("why does 539.0 fail?", "s-own"))
+        a._last_workflow_contexts.pop("s-own", None)

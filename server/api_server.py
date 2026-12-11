@@ -3950,6 +3950,13 @@ def _run_searches(searches: dict, limit_s: float) -> dict[str, _Search]:
     return out
 
 
+def _conversation_workflow(question: str, session_id: str) -> str | None:
+    """The workflow a follow-up without its own subject is about: none when the question names a workflow, build, PR or issue itself."""
+    if re.search(r"(?<![\w.])\d{1,8}\.\d{1,7}(?![\w]|\.\d)|#\d{3,6}\b|\b(?:pr|issue)\s*#?\d{3,6}\b", question, re.IGNORECASE) or IB_TAG_RE.search(question):
+        return None
+    return _last_workflow_contexts.get(session_id)
+
+
 def _turn_workflow(question: str, session_id: str) -> str | None:
     """The workflow this turn is about: named in the question, else the one the conversation is about."""
     named = re.search(r"(?<![\w.])(\d{1,8}\.\d{1,7})(?![\w]|\.\d)", question)
@@ -23057,9 +23064,15 @@ def _ai_supervise(req: ChatRequest, first: "ChatResponse", sid: str, history: li
     if known and _known_question_changes_ask(known, question):
         print(f"AI supervisor: dropped known question {known[:90]!r}: it asks about reports, the person asked whether it is new")
         known = ""
+    subject = _conversation_workflow(question, sid)
+    if known and subject and subject not in known:
+        print(f"AI supervisor: dropped known question {known[:90]!r}: it leaves out workflow {subject}, which the conversation is about")
+        known = ""
     if known and known.strip().lower() != question.strip().lower():
         try:
             second = _chat(req.model_copy(update={"question": known, "session_id": sid}))
+            if subject and subject not in second.answer:
+                raise ValueError(f"its answer is not about workflow {subject}")
             if second.route != _NEEDS_AI_ROUTE and not second.route.startswith(("clarification", "error")) and (nothing_yet or second.answer != first.answer):
                 second_verdict = None if _scope_mismatch(question, second.answer) else _ai_judged(question, second.answer, history)
                 if second_verdict and second_verdict["fits"]:
