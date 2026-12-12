@@ -10168,7 +10168,8 @@ def _first_last_builds_text(tags: list[str], first_label: str, last_label: str) 
 
     def build_of(when: str) -> str:
         same = [tag for tag in tags if tag[-15:] == when]
-        best = max(same, key=_ib_sort_key)
+        # same series and time: the primary IB first, then by name, so the answer is the same every time
+        best = max(same, key=lambda tag: (_ib_sort_key(tag), bool(re.match(r"CMSSW_\d+_\d+_X_", tag)), tag))
         return f"`{best}`" + (f" (and {len(same) - 1} other build(s) from that date)" if len(same) > 1 else "")
 
     return f"{first_label} {build_of(min(whens))}, {last_label} {build_of(max(whens))}"
