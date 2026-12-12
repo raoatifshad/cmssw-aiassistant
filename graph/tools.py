@@ -2025,7 +2025,7 @@ def search_test_log_problems_report(text: str, category: str | None = None, limi
                  "node.owners AS owners, node.category AS category",
                  {"q": text_query}) if text_query else None,
         "same IB": ("MATCH (p:LogProblem) WHERE p.ib_tag IN $tags AND p.category = $category "
-                    "RETURN p.signature_id AS sid, count(*) AS n ORDER BY n DESC LIMIT 3",
+                    "RETURN p.signature_id AS sid, count(*) AS n ORDER BY n DESC, sid LIMIT 3",
                     {"tags": parsed["ib_tags"], "category": category}) if category and parsed["ib_tags"] else None,
     }
     driver = get_driver()
@@ -2120,7 +2120,7 @@ def search_test_log_problems_report(text: str, category: str | None = None, limi
             if split["other"] and not split["same"]:
                 match[sid] = ("related", match[sid][1], [])  # same wording, only with other codes: not this error
     rank = {level: i for i, level in enumerate(MATCH_LEVELS)}
-    chosen = sorted(match, key=lambda sid: (rank[match[sid][0]], -match[sid][1]))[:limit]
+    chosen = sorted(match, key=lambda sid: (rank[match[sid][0]], -match[sid][1], sid))[:limit]   # sid: same order every run
     return {"problems": _log_problem_details(chosen, match, code_split), "searched": searched, "failed": failed}
 
 
@@ -2145,7 +2145,7 @@ def _log_problem_details(chosen: list[str], match: dict, code_split: dict | None
     excluded = [key for split in code_split.values() if split["same"] for key in split["excluded"]]
     rows = _run_query(
         "MATCH (p:LogProblem) WHERE p.signature_id IN $sids AND NOT p.key IN $excluded "
-        "WITH p ORDER BY p.ib_tag DESC "
+        "WITH p ORDER BY p.ib_tag DESC, p.arch, p.key "
         "WITH p.signature_id AS sid, collect(p) AS ps "
         "RETURN sid, ps[0].kind AS kind, ps[0].category AS category, ps[0].summary AS summary, "
         "ps[0].origin AS origin, ps[0].evidence AS evidence, ps[0].ib_tag AS example_tag, "
@@ -2161,13 +2161,13 @@ def _log_problem_details(chosen: list[str], match: dict, code_split: dict | None
         "MATCH (p:LogProblem) WHERE p.signature_id IN $sids AND NOT p.key IN $excluded "
         "UNWIND range(0, size(p.owners) - 1) AS i "
         "RETURN p.signature_id AS sid, p.suite AS suite, p.owners[i] AS owner, p.owner_statuses[i] AS status, "
-        "count(*) AS n",
+        "count(*) AS n ORDER BY sid, suite, owner",
         {"sids": chosen, "excluded": excluded},
     )
     module_rows = _run_query_all(
         "MATCH (p:LogProblem) WHERE p.signature_id IN $sids AND NOT p.key IN $excluded "
         "WITH p ORDER BY p.ib_tag DESC UNWIND coalesce(p.modules, []) AS m "
-        "WITH p.signature_id AS sid, m, count(*) AS n ORDER BY n DESC "
+        "WITH p.signature_id AS sid, m, count(*) AS n ORDER BY n DESC, m "
         "RETURN sid, collect(m)[0..10] AS modules",
         {"sids": chosen, "excluded": excluded},
     )
@@ -2187,7 +2187,7 @@ def _log_problem_details(chosen: list[str], match: dict, code_split: dict | None
             status = entry["status"]
             counts = tests.setdefault(entry["owner"], {"suite": entry["suite"], "passed": 0, "failed": 0, "other": 0})
             counts[status if status in ("passed", "failed") else "other"] += entry["n"]
-        tags = sorted({p["tag"] for p in places}, key=_ib_when)
+        tags = sorted({p["tag"] for p in places}, key=lambda tag: (_ib_when(tag), tag))
         series_last: dict[tuple, str] = {}
         for p in places:
             key = (p["tag"][:-15], p["arch"], p["variant"], p["suite"])
@@ -2211,9 +2211,9 @@ def _log_problem_details(chosen: list[str], match: dict, code_split: dict | None
             series_total=len(series_last),
             series_gone=[dict(r) for r in newer if r["newer_builds"]],
             other_result_codes=sorted(
-                ({"code": code, "ib_count": len(ib_tags), "example": max(ib_tags, key=_ib_when)}
+                ({"code": code, "ib_count": len(ib_tags), "example": max(ib_tags, key=lambda tag: (_ib_when(tag), tag))}
                  for code, ib_tags in code_split.get(row["sid"], {}).get("other", {}).items()),
-                key=lambda item: -item["ib_count"]),
+                key=lambda item: (-item["ib_count"], item["code"])),
         )
         results.append(row)
     return results
