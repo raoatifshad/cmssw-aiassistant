@@ -30,6 +30,7 @@ from build_graph import file_hash, ib_key, mark_source_imported, source_needs_im
 sys.path.insert(0, str(Path(__file__).parent.parent / "graph"))
 from neo4j_conn import get_driver, setup_schema  # noqa: E402
 import ib_test_log_scanner as scanner  # noqa: E402
+from ingest_qa_logs import ingest_qa_logs  # noqa: E402
 
 REMOTE_ROOT = "/data/sdt/buildlogs"
 SERIOUS_KINDS = {"fatal_exception", "sanitizer", "ubsan", "crash", "assertion", "uncaught_exception",
@@ -261,6 +262,10 @@ def ingest_test_logs(driver, root: Path, force: bool = False) -> int:
     linked, orphans = link_runs_to_ibs(driver)
     print(f"  linked {linked} earlier runs to their IB; {orphans} runs have no IB in the dashboard data yet "
           f"(refresh cmsrepo + build_graph.py, then rerun this)")
+    try:
+        ingest_qa_logs(driver, root, force)   # results/qa/ arrives the same way, from the same sender
+    except Exception as exc:   # the test logs are imported already; QA is tried again next run
+        print(f"  WARNING: QA logs not imported: {type(exc).__name__}: {exc}")
     return imported
 
 

@@ -250,7 +250,7 @@ def newest_result_mtime() -> float:
     if not os.access(RESULTS, os.R_OK | os.X_OK):
         raise StepFailed(f"cannot read {RESULTS} (permissions / SELinux label?)")
     newest = 0.0
-    for kind in ("unit", "addon", "relval"):
+    for kind in ("unit", "addon", "relval", "qa"):
         if not (RESULTS / kind).exists():
             continue
         for dirpath, _, files in os.walk(RESULTS / kind, onerror=unreadable):

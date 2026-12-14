@@ -59,12 +59,13 @@ PROGRESS_KNOWN = ".progress-known"     # sha256 of the last one saved
 MAX_BYTES = 32 * 1024 * 1024            # compressed; real files are KBs .. ~3 MB
 MAX_UNPACKED = 512 * 1024 * 1024        # guards against a gzip bomb
 
-FILE_NAMES = {"unit": "unitTestLogs.json.gz", "addon": "addOnTests.json.gz", "relval": "pyRelValMatrixLogs.json.gz"}
-ITEMS_KEY = {"unit": "tests", "addon": "tests", "relval": "workflows"}
+FILE_NAMES = {"unit": "unitTestLogs.json.gz", "addon": "addOnTests.json.gz", "relval": "pyRelValMatrixLogs.json.gz",
+              "qa": "qaLogs.json.gz"}
+ITEMS_KEY = {"unit": "tests", "addon": "tests", "relval": "workflows", "qa": "files"}
 ARCH_RE = re.compile(r"^[a-z0-9]+_[a-z0-9]+_[a-z0-9]+$")          # el9_amd64_gcc14
 TAG_RE = re.compile(r"^CMSSW_\d+_\d+_[A-Za-z0-9_]*X_\d{4}-\d{2}-\d{2}-\d{4}$")
 WORKFLOW_RE = re.compile(r"^[0-9]+(\.[0-9]+)?_[^/\s\x00-\x1f]{1,200}$")   # 1001.0_RunMinBias2011A
-MEMBER_RE = re.compile(r"^(?P<kind>unit|addon|relval)/[^./\x00-\x1f][^/\x00-\x1f]{0,250}\.json\.gz$")
+MEMBER_RE = re.compile(r"^(?P<kind>unit|addon|relval|qa)/[^./\x00-\x1f][^/\x00-\x1f]{0,250}\.json\.gz$")
 VARIANT_RE = re.compile(r"^(gpu|other)/[A-Za-z0-9][A-Za-z0-9_.-]*$")
 
 
@@ -138,7 +139,7 @@ def target_path(data: dict) -> Path:
     relative to the results folder. Raises Rejected."""
     kind = data.get("kind")
     if kind not in FILE_NAMES:
-        raise Rejected(400, f"unknown kind {kind!r} (unit, addon or relval)")
+        raise Rejected(400, f"unknown kind {kind!r} (unit, addon, relval or qa)")
     source = data.get("source")
     if not isinstance(source, dict):
         raise Rejected(400, "no source block")
