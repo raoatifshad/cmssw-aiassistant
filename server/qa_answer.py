@@ -14,6 +14,12 @@ QA_QUESTION_RE = re.compile(
 _TAG_RE = re.compile(r"\bCMSSW_[A-Za-z0-9_]+_\d{4}-\d{2}-\d{2}-\d{4}\b")
 _LATEST_RE = re.compile(r"\b(?:latest|newest|last|current|today'?s?)\b", re.IGNORECASE)
 DUPDICT_FILES = ("dupDict-dup.log", "dupDict-edmPD.log", "dupDict-lostDefs.log")
+# a short follow-up to a QA answer: "are they reported?", "since when?", "which PR caused it?"
+_FOLLOW_UP_RE = re.compile(r"\b(?:reported|issues?|since\s+when|when\s+did|which\s+prs?|what\s+prs?|caused?|broke|fix(?:ed)?|who|why|known)\b",
+                           re.IGNORECASE)
+_OTHER_SUBJECT_RE = re.compile(r"\b(?:relvals?|workflows?|unit[\s-]*tests?|builds?|clang|warnings?|exceptions?|addon|fwlite|hlt|static)\b",
+                               re.IGNORECASE)
+_REPORTED_RE = re.compile(r"\b(?:reported|issues?|known|github)\b", re.IGNORECASE)
 _PASTE_RE = re.compile(r"Begin\s+Fatal\s+Exception|Exception\s+Message|%MSG|Traceback|exception\s+of\s+category", re.IGNORECASE)
 _STATUS = {"passed": "✅ passed", "error": "❌ failed", "failed": "❌ failed"}
 _NOTE = ("Touched = the package is in the PR's changed files (GitHub backup). This is relevance only: it does not prove "
@@ -23,6 +29,22 @@ _NOTE = ("Touched = the package is in the PR's changed files (GitHub backup). Th
 def is_qa_question(question: str) -> bool:
     text = question.strip()
     return bool(QA_QUESTION_RE.search(text)) and "\n" not in text and len(text) <= 250 and not _PASTE_RE.search(text)
+
+
+_OTHER_OBJECT_RE = re.compile(r"#\d+|\b\d{4,6}\b|\b\d+\.\d+\b|/")
+_PRONOUN_RE = re.compile(r"\b(?:they|them|it|this|these|that|those)\b", re.IGNORECASE)
+
+
+def is_follow_up(question: str) -> bool:
+    """A follow-up about the QA answer just given: about "it/they" or with no object at all ("since when?"),
+    never naming something else (an IB, a PR or issue number, a workflow, a path, "the latest")."""
+    text = question.strip()
+    if len(text) > 100 or "\n" in text or not _FOLLOW_UP_RE.search(text):
+        return False
+    if _OTHER_SUBJECT_RE.search(text) or _PASTE_RE.search(text) or _TAG_RE.search(text) or _OTHER_OBJECT_RE.search(text) \
+            or _LATEST_RE.search(text):
+        return False
+    return bool(_PRONOUN_RE.search(text)) or len(re.findall(r"\w+", text)) <= 3
 
 
 def _utc(tag: str) -> dt.datetime:
@@ -104,9 +126,9 @@ def _related_prs(finding: dict, first: str, clean: str | None) -> list[str]:
     return lines
 
 
-def _reported(finding: dict, since_tag: str) -> list[str]:
+def _reported(finding: dict, since_tag: str, days: int = 2) -> list[str]:
     """Issues and PRs opened since a little before the finding appeared that name it (title or description)."""
-    since = (_utc(since_tag) - dt.timedelta(days=2)).date().isoformat()
+    since = (_utc(since_tag) - dt.timedelta(days=days)).date().isoformat()
     name = re.sub(r'["\\]', "", finding["name"])
     try:
         rows = _rows("CALL db.index.fulltext.queryNodes('github_artifact_text', $q) YIELD node, score "
@@ -137,23 +159,24 @@ def latest_with_qa() -> str | None:
     return max(tags, key=key) if tags else None
 
 
-def qa_answer(question: str, session_tag: str | None = None) -> str | None:
-    """The IB named in the question; "latest" or none named: the newest IB of the default release with a Q/A result
-    (or the session's IB when the question names none and does not say latest). Two IBs named: None (other answers)."""
-    if not is_qa_question(question):
+def qa_answer(question: str, session_tag: str | None = None, follow_up_tag: str | None = None) -> tuple[str, str] | None:
+    """(answer, its IB; None when that IB is not imported). The IB named in the question; "latest" or none named: the newest IB of the default release with a
+    Q/A result (or the session's IB when the question names none and does not say latest). Two IBs named: None (other
+    answers). follow_up_tag: the IB of the QA answer just before, for "are they reported?"."""
+    if not follow_up_tag and not is_qa_question(question):
         return None
     named = list(dict.fromkeys(_TAG_RE.findall(question)))
     if len(named) > 1:
         return None
-    picked = not named and (bool(_LATEST_RE.search(question)) or not session_tag)
-    tag = named[0] if named else (latest_with_qa() if picked else session_tag)
+    picked = not named and not follow_up_tag and (bool(_LATEST_RE.search(question)) or not session_tag)
+    tag = named[0] if named else (follow_up_tag or (latest_with_qa() if picked else session_tag))
     if not tag:
         return None
     archs = _rows("MATCH (ib:IB {tag:$t}) OPTIONAL MATCH (ib)-[:HAS_QA_RUN]->(r:QARun) "
                   "RETURN ib.arch AS arch, ib.qa_status AS status, r.files AS files, coalesce(r.truncated, []) AS truncated, "
                   "[(r)-[:HAS_QA_FINDING]->(f:QAFinding) | properties(f)] AS findings ORDER BY arch", t=tag)
     if not archs:
-        return f"`{tag}` is not imported."
+        return f"`{tag}` is not imported.", None
     lines = [f"**Q/A of `{tag}`**" + (" (the newest IB with a Q/A result)" if picked else "")
              + ". The IB dashboard's Q/A row is the duplicate-dictionary check (dupDict):"]
     for a in archs:
@@ -171,7 +194,10 @@ def qa_answer(question: str, session_tag: str | None = None) -> str | None:
     if not with_logs:
         lines += ["", "The QA logs of this IB are not imported, so only the dashboard status is known. "
                       "The details are on the IB page: the Q/A link of each architecture."]
-        return "\n".join(lines)
+        if (follow_up_tag or re.search(r"\breported\b", question, re.IGNORECASE)) and _REPORTED_RE.search(question) \
+                and any(a["status"] in ("error", "failed") for a in archs):
+            lines += ["", *_reported({"name": "dupDict"}, tag, days=14)]
+        return "\n".join(lines), tag
     grouped: dict[str, tuple[dict, list[str]]] = {}
     for a in with_logs:
         for f in a["findings"]:
@@ -207,4 +233,4 @@ def qa_answer(question: str, session_tag: str | None = None) -> str | None:
     missing = [a["arch"] for a in archs if a["files"] is None]
     if missing:
         lines.append("\nQA logs not imported for: " + ", ".join(f"`{a}`" for a in missing) + ".")
-    return "\n".join(lines)
+    return "\n".join(lines), tag

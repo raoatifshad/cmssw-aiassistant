@@ -53,7 +53,7 @@ from server.github_ask import github_named_ask_answer  # noqa: E402
 from server.sample_questions import help_markdown as sample_help_markdown, next_suggestions, sample_groups, PASTE_HINT  # noqa: E402
 from server.pr_cause import answered_paste as pr_cause_answered_paste, cause_answer as pr_cause_answer, cause_hint as pr_cause_hint, files_answer as pr_cause_files_answer  # noqa: E402
 from server.question_catalog import KNOWN_QUESTIONS  # noqa: E402
-from server.qa_answer import is_qa_question, qa_answer  # noqa: E402
+from server.qa_answer import is_follow_up as is_qa_follow_up, is_qa_question, qa_answer  # noqa: E402
 from server import test_log_ingest  # noqa: E402
 from graph.analytics import _github_data_reach, default_ib, neighbour_build, newest_complete_primary, partial_builds, pr_files, pr_origin, relval_counts  # noqa: E402
 from graph.github_reader import read_github_item, read_pr_changes  # noqa: E402
@@ -22556,18 +22556,30 @@ def _build_form_text(question: str, sid: str) -> tuple[str, dict] | None:
     return (_with_partial_build_note(found[0], question), {**reading.form, "tag": found[1]}) if found else None
 
 
-def _qa_logs_response(req: ChatRequest) -> "ChatResponse | None":
-    if not is_qa_question(req.question):
-        return None
+# session id -> the IB of the QA answer just given, so "are they reported?" stays on QA (dropped by any other answer)
+_qa_last: dict[str, str] = {}
+
+
+def _qa_logs_response(req: ChatRequest, qa_before: str | None = None) -> "ChatResponse | None":
+    """qa_before: the IB of the QA answer given just before in this session (taken out of _qa_last by the caller)."""
     sid = req.session_id or str(uuid.uuid4())
+    follow = qa_before if is_qa_follow_up(req.question) else None
+    if not follow and not is_qa_question(req.question):
+        return None
     try:
         if any(sid in store for store in _waiting_for_reply()):
             return None
-        text = qa_answer(req.question, _latest_ib_contexts.get(sid))
+        found = qa_answer(req.question, _latest_ib_contexts.get(sid), follow)
     except Exception as exc:
         print(f"WARNING: QA answer failed: {exc}")
         return None
-    return _chat_response(sid, req.question, text, "deterministic:qa_logs") if text else None
+    if not found:
+        return None
+    text, tag = found
+    if tag:   # not for an IB that is not imported
+        _qa_last[sid] = tag
+        _latest_ib_contexts[sid] = tag   # "and the unit tests?" next is about the same build
+    return _chat_response(sid, req.question, text, "deterministic:qa_logs")
 
 
 def _build_form_response(req: ChatRequest) -> "ChatResponse | None":
@@ -22673,6 +22685,8 @@ def _chat_within_limit(req: ChatRequest) -> "ChatResponse":
     ANSWER_DEADLINE.set(started + AI_TIME_LIMIT_S)
     stats = answer_stats.start()
     investigation.start_answer()
+    # only the next question can be a QA follow-up: whatever answers now, it is gone unless the QA answer sets it again
+    qa_before = _qa_last.pop(req.session_id, None) if req.session_id else None
     try:
         if req.session_id:
             step = investigation.on_question(req.session_id, req.question)
@@ -22682,7 +22696,7 @@ def _chat_within_limit(req: ChatRequest) -> "ChatResponse":
                 _session_pastes[req.session_id] = step["chosen"]
                 req = req.model_copy(update={"question": step["question"]})
         # the Q/A row explained from the QA logs: before the forms and the failure overview, which read "QA failures" as any failure
-        response = _qa_logs_response(req)
+        response = _qa_logs_response(req, qa_before)
         if response is None and QUESTION_FORM == "on":
             response = _build_form_response(req)
         if response is None and QUESTION_FORM == "on":
@@ -24501,7 +24515,7 @@ def _session_stores() -> list[dict]:
     """Everything the server keeps in memory per chat."""
     from server import pr_cause
     return [_sessions, _pr_contexts, _pending_ib_comparisons, _failed_relval_contexts, _pending_relval_scopes, _pending_unittest_scopes,
-            _pending_workflow_choices, _last_workflow_contexts, _last_capability_contexts, _pending_frequent_failure_scopes, _latest_ib_contexts,
+            _pending_workflow_choices, _last_workflow_contexts, _last_capability_contexts, _pending_frequent_failure_scopes, _latest_ib_contexts, _qa_last,
             _latest_ib_arch_contexts, _relval_exception_contexts, _pasted_exception_search_contexts, _last_issue_contexts, _turn_memory,
             _default_tag_notes, _session_pastes, _workflow_newest_failing_tag, _last_failed_builds, _session_questions, _last_exception_answers,
             _last_package_contexts, _last_series_compares, _ai_supervisor_history, _request_planner.pending,
