@@ -176,6 +176,13 @@ class FirstLastTests(unittest.TestCase):
         self.assertEqual(_first_last_builds_text(["CMSSW_12_4_X_2026-11-03-2300", "CMSSW_13_0_X_2026-11-03-2300"], "first in", "last in"),
                          "all from the `2026-11-03-2300` builds")
 
+    def test_tied_builds_name_the_primary_in_any_order(self):
+        tags = ["CMSSW_20_1_NONLTO_X_2026-12-11-2300", "CMSSW_20_1_X_2026-12-11-2300", "CMSSW_20_1_ASAN_X_2026-12-11-2300",
+                "CMSSW_20_1_X_2026-10-01-2300", "CMSSW_20_1_PY314_X_2026-10-01-2300"]
+        texts = {_first_last_builds_text(order, "first in", "last in") for order in (tags, tags[::-1], tags[2:] + tags[:2])}
+        self.assertEqual(texts, {"first in `CMSSW_20_1_X_2026-10-01-2300` (and 1 other build(s) from that date), "
+                                 "last in `CMSSW_20_1_X_2026-12-11-2300` (and 2 other build(s) from that date)"})
+
 
 class ResultCodeTests(unittest.TestCase):
     def test_only_stated_result_codes_count(self):

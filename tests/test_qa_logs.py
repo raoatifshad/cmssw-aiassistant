@@ -205,20 +205,47 @@ class AnswerTests(unittest.TestCase):
         self.assertEqual(qa._plugin_package("pluginPhase2TrackerRawToDigiTest.so", packages), "EventFilter/Phase2TrackerRawToDigi")
         self.assertIsNone(qa._plugin_package("pluginNothing.so", packages))
 
+    def test_follow_up_questions(self):
+        for q in ("are they reported?", "since when?", "which PR caused it?", "is it fixed?"):
+            self.assertTrue(qa.is_follow_up(q), q)
+        for q in ("are the unit tests reported?", "which relvals fail?", "since when does the build fail?",
+                  "who touched DataFormats/Foo?", "is #52761 fixed?", "issue 47000?", "since when does 140.051 fail?",
+                  "known issues in the latest IB?", "why did CMSSW_20_1_X_2026-12-12-2300 fail?", "why is the sky blue today?"):
+            self.assertFalse(qa.is_follow_up(q), q)
+
+    def test_follow_up_stays_on_the_ib_of_the_qa_answer(self):
+        archs = [dict(arch="el9_amd64_gcc14", status="error", files=None, truncated=[], findings=[])]
+        with patch.object(qa, "_rows", return_value=archs), \
+                patch.object(qa, "_reported", return_value=["No cmssw issue or PR opened since 2026-11-29 names `dupDict`."]) as rep:
+            text, tag = qa.qa_answer("are they reported?", "CMSSW_20_1_X_2026-12-14-1100", follow_up_tag=TAG)
+        self.assertEqual(tag, TAG)
+        self.assertIn(TAG, text)
+        rep.assert_called_once()   # no logs, but "reported?" still searches GitHub for dupDict
+
+    def test_an_ib_not_imported_is_not_kept_as_the_session_ib(self):
+        with patch.object(qa, "_rows", return_value=[]):
+            self.assertEqual(qa.qa_answer("QA of CMSSW_20_1_X_2026-12-31-2300?"), ("`CMSSW_20_1_X_2026-12-31-2300` is not imported.", None))
+
+    def test_a_first_qa_question_does_not_search_github(self):
+        archs = [dict(arch="el9_amd64_gcc14", status="error", files=None, truncated=[], findings=[])]
+        with patch.object(qa, "_rows", return_value=archs), patch.object(qa, "_reported") as rep:
+            qa.qa_answer("QA issues of CMSSW_20_1_X_2026-12-13-2300?")
+        rep.assert_not_called()
+
     def test_two_ibs_named_left_to_the_comparison_answers(self):
         self.assertIsNone(qa.qa_answer(f"compare QA of {TAG} and CMSSW_20_1_X_2026-12-12-2300"))
 
     def test_latest_is_the_latest_even_after_another_ib_in_the_session(self):
         with patch.object(qa, "latest_with_qa", return_value="CMSSW_20_1_X_2026-12-14-1100") as latest, \
                 patch.object(qa, "_rows", return_value=[]):
-            text = qa.qa_answer("QA of the latest IB?", TAG)
+            text = qa.qa_answer("QA of the latest IB?", TAG)[0]
         latest.assert_called_once()
         self.assertIn("CMSSW_20_1_X_2026-12-14-1100", text)
 
     def test_incomplete_logs_never_say_no_finding(self):
         archs = [dict(arch="el9_amd64_gcc14", status=None, files=["chkPyConf.log"], truncated=[], findings=[])]
         with patch.object(qa, "_rows", return_value=archs):
-            text = qa.qa_answer("QA status?", TAG)
+            text = qa.qa_answer("QA status?", TAG)[0]
         self.assertNotIn("no finding", text.replace("a missing finding", ""))
         self.assertIn("incomplete", text)
 
@@ -227,9 +254,17 @@ class AnswerTests(unittest.TestCase):
                       ib_tag=TAG, arch="el9_amd64_gcc14")
         archs = [dict(arch="el9_amd64_gcc14", status=None, files=list(qa.DUPDICT_FILES) + ["chkPyConf.log"], truncated=[], findings=[pyconf])]
         with patch.object(qa, "_rows", return_value=archs):
-            text = qa.qa_answer("QA status?", TAG)
+            text = qa.qa_answer("QA status?", TAG)[0]
         self.assertIn("✅ no dupDict finding", text)
         self.assertIn("not part of the Q/A row", text)
+
+    def test_pr_and_issue_numbers_link_to_github(self):
+        self.assertEqual(qa._github_link("PR", 52802), "[#52802](https://github.com/cms-sw/cmssw/pull/52802)")
+        self.assertEqual(qa._github_link("Issue", 52082), "[#52082](https://github.com/cms-sw/cmssw/issues/52082)")
+        with patch.object(qa, "_rows", return_value=[dict(kind="PR", number=52802, title="BES Offline", state="open")]), \
+                patch.object(qa, "_github_data_reach", return_value=None):
+            text = "\n".join(qa._reported({"name": "ClusterAnalyzer"}, TAG))
+        self.assertIn("PR [#52802](https://github.com/cms-sw/cmssw/pull/52802) BES Offline (open)", text)
 
     def test_ib_time_is_geneva_time(self):
         self.assertEqual(qa._utc("CMSSW_20_1_X_2026-12-10-1100").strftime("%Y-%m-%dT%H:%M"), "2026-12-10T10:00")
@@ -237,7 +272,7 @@ class AnswerTests(unittest.TestCase):
 
     def test_without_qa_logs_only_the_status_and_where_to_look(self):
         with patch.object(qa, "_rows", return_value=[dict(arch="el9_amd64_gcc14", status="error", files=None, truncated=[], findings=[])]):
-            text = qa.qa_answer("why did QA fail?", TAG)
+            text = qa.qa_answer("why did QA fail?", TAG)[0]
         self.assertIn("❌ failed", text)
         self.assertIn("not imported", text)
 
@@ -246,7 +281,7 @@ class AnswerTests(unittest.TestCase):
         archs = [dict(arch="el9_amd64_gcc14", status="error", files=list(qa.DUPDICT_FILES), truncated=[], findings=[finding])]
         with patch.object(qa, "_rows", side_effect=[archs, []]), \
                 patch.object(qa, "_related_prs", return_value=[]), patch.object(qa, "_reported", return_value=[]):
-            text = qa.qa_answer("why did QA fail?", TAG)
+            text = qa.qa_answer("why did QA fail?", TAG)[0]
         self.assertIn("`ClusterAnalyzer` is defined in 2 libraries", text)
         self.assertIn("pluginPhase2TrackerRawToDigiTest.so", text)
         self.assertNotIn("<", text.replace("<-", ""))
@@ -254,7 +289,7 @@ class AnswerTests(unittest.TestCase):
     def test_clean_logs_say_no_finding(self):
         archs = [dict(arch="el9_amd64_gcc14", status="passed", files=list(qa.DUPDICT_FILES), truncated=[], findings=[])]
         with patch.object(qa, "_rows", return_value=archs):
-            text = qa.qa_answer("QA status?", TAG)
+            text = qa.qa_answer("QA status?", TAG)[0]
         self.assertIn("✅ passed", text)
         self.assertIn("have no finding", text)
 
