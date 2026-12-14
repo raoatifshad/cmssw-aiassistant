@@ -91,6 +91,12 @@ NODES:
         — one line of cms-bot's config.map: how an IB queue is configured (flavour is null for
         the primary queue; build_day 0 = Sunday). Configuration, not results.
     (:ImportState {source_id, content_hash, source_type, source_path, last_ingested_at})
+    (:QARun {key, ib_key, ib_tag, arch, files, truncated, findings, scanned_at}) — the QA logs of one IB and architecture
+        (files = which QA logs were read, truncated = cut at 64 KB; findings = how many QAFinding). No QARun = not imported;
+        dupDict is only known when all three dupDict-*.log files are in files.
+    (:QAFinding {check, part, file, name, items, signature, ib_tag, arch}) — one QA problem: check 'dupDict'
+        (part 'duplicate plugins' / 'duplicate dictionaries' / 'lost dictionary definitions'; the IB's qa_status)
+        or 'pyConfigs'; name = the plugin or class, items = the libraries / classes_def.xml files it is in.
     (:TestLogRun {key, ib_key, ib_tag, arch, suite, run_variant, queue, server_path, total, passed,
         failed, other, passed_tests, failed_tests, other_tests, failed_details, scanned_at, scanner_version, zip_size,
         jobs_done, jobs_total, complete, closed, not_scanned})
@@ -153,6 +159,7 @@ EDGES:
   (RelVal)-[:USED_COMMAND]->(WorkflowCommand)
   (UnitTest)-[:IN_PACKAGE]->(Package)
   (IB)-[:HAS_TEST_LOG]->(TestLogRun)
+  (IB)-[:HAS_QA_RUN]->(QARun)-[:HAS_QA_FINDING]->(QAFinding)
   (TestLogRun)-[:HAS_PROBLEM]->(LogProblem)
   (LogProblem)-[:HAS_SIGNATURE]->(ProblemSignature)
   // PR.additions, deletions and changed_files exist only on PRs from the dashboard's files, so most have none: say how many of the PRs a "biggest" covers
