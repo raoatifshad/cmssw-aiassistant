@@ -50,6 +50,12 @@ BUILD_TARGETS = [
     ("test-log problems", "LogProblem",
      f"MATCH (run:TestLogRun)-[:HAS_PROBLEM]->(n:LogProblem) WHERE {_WHEN.format(tag='run.ib_tag')} < $cutoff",
      "run.source_id"),
+    ("QA findings", "QAFinding",
+     f"MATCH (run:QARun)-[:HAS_QA_FINDING]->(n:QAFinding) WHERE {_WHEN.format(tag='run.ib_tag')} < $cutoff",
+     "run.source_id"),
+    ("QA runs", "QARun",
+     f"MATCH (n:QARun) WHERE {_WHEN.format(tag='n.ib_tag')} < $cutoff",
+     "n.source_id"),
     # after their problems, so a run interrupted halfway is still found on the next run
     ("test-log runs", "TestLogRun",
      f"MATCH (n:TestLogRun) WHERE {_WHEN.format(tag='n.ib_tag')} < $cutoff",

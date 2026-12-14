@@ -62,6 +62,7 @@ def setup_schema(driver):
         "CREATE CONSTRAINT IF NOT EXISTS FOR (n:Host) REQUIRE n.name IS UNIQUE",
         "CREATE CONSTRAINT IF NOT EXISTS FOR (n:DocChunk) REQUIRE n.id IS UNIQUE",
         "CREATE CONSTRAINT IF NOT EXISTS FOR (n:TestLogRun) REQUIRE n.key IS UNIQUE",
+        "CREATE CONSTRAINT IF NOT EXISTS FOR (n:QARun) REQUIRE n.key IS UNIQUE",
         "CREATE CONSTRAINT IF NOT EXISTS FOR (n:LogProblem) REQUIRE n.key IS UNIQUE",
         "CREATE CONSTRAINT IF NOT EXISTS FOR (n:ProblemSignature) REQUIRE n.signature_id IS UNIQUE",
         "CREATE CONSTRAINT IF NOT EXISTS FOR (n:ProblemFirstSeen) REQUIRE n.key IS UNIQUE",
@@ -101,6 +102,8 @@ def setup_schema(driver):
         "CREATE INDEX IF NOT EXISTS FOR (n:Warning) ON (n.source_id)",
         "CREATE INDEX IF NOT EXISTS FOR (n:TestLogRun) ON (n.source_id)",
         "CREATE INDEX IF NOT EXISTS FOR (n:TestLogRun) ON (n.ib_key)",
+        "CREATE INDEX IF NOT EXISTS FOR (n:QARun) ON (n.ib_tag)",
+        "CREATE INDEX IF NOT EXISTS FOR (n:QAFinding) ON (n.signature)",
         "CREATE INDEX IF NOT EXISTS FOR (n:LogProblem) ON (n.source_id)",
         "CREATE INDEX IF NOT EXISTS FOR (n:LogProblem) ON (n.ib_key)",
         # chat filters test-log problems by IB tag (sanitizer list, named test): 1.8 s over
