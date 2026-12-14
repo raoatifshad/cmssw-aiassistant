@@ -182,6 +182,39 @@ class SearchMatchLevelTests(unittest.TestCase):
         self.assertEqual(found["full"][0], "contains")
         self.assertEqual(list(found)[0], "full")
 
+    def test_equal_matches_come_in_the_same_order_every_run(self):
+        hits = [dict(sid=f"s{i}", category="PluginNotFound", owners=["x"],
+                     text="Unable to find plugin 'TracksterInferenceByPFN' in category 'X'") for i in range(7)]
+        orders = set()
+        for rows in (hits, hits[::-1], hits[3:] + hits[:3]):
+            with patch("tools.get_driver") as get_driver, patch("tools._run_query", side_effect=_detail_rows), \
+                    patch("tools._run_query_all", side_effect=_detail_rows):
+                get_driver.return_value.session.return_value = _FakeSession(set(), rows, [])
+                orders.add(tuple(r["sid"] for r in search_test_log_problems(TRACKSTER_PASTE)))
+        self.assertEqual(orders, {("s0", "s1", "s2", "s3", "s4")})
+
+    def test_tied_builds_and_codes_come_in_the_same_order_every_run(self):
+        import tools
+        same_day = ["CMSSW_20_1_X_2026-12-11-2300", "CMSSW_20_1_ASAN_X_2026-12-11-2300", "CMSSW_20_1_NONLTO_X_2026-12-11-2300"]
+
+        def details(tags):
+            def rows(cypher, params=None):
+                if "IN $sids" not in cypher or "UNWIND" in cypher:
+                    return []
+                row = _detail_rows(cypher, params)[0]
+                row["places"] = [dict(tag=t, arch="el9_amd64_gcc14", variant="", suite="unit") for t in tags]
+                return [row]
+            split = {"s": {"same": set(), "excluded": [], "other": {"65280": set(tags), "256": set(tags)}}}
+            with patch("tools._run_query", side_effect=rows), patch("tools._run_query_all", side_effect=rows):
+                found = tools._log_problem_details(["s"], {"s": ("related", 1, [])}, split)[0]
+            return found["ib_tags"], [(c["code"], c["example"]) for c in found["other_result_codes"]]
+
+        self.assertEqual({repr(details(order)) for order in (same_day, same_day[::-1], same_day[1:] + same_day[:1])},
+                         {repr(details(same_day))})
+        tags, codes = details(same_day)
+        self.assertEqual(tags, sorted(same_day))
+        self.assertEqual(codes, [("256", "CMSSW_20_1_X_2026-12-11-2300"), ("65280", "CMSSW_20_1_X_2026-12-11-2300")])
+
 
 class NotFoundAnswerTests(unittest.TestCase):
     @patch("server.api_server.test_log_coverage", return_value={"first": "2026-10-01-1100", "last": "2026-10-12-1100", "runs": 2046})
