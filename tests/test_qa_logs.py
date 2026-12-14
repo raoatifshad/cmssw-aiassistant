@@ -258,6 +258,14 @@ class AnswerTests(unittest.TestCase):
         self.assertIn("✅ no dupDict finding", text)
         self.assertIn("not part of the Q/A row", text)
 
+    def test_pr_and_issue_numbers_link_to_github(self):
+        self.assertEqual(qa._github_link("PR", 52802), "[#52802](https://github.com/cms-sw/cmssw/pull/52802)")
+        self.assertEqual(qa._github_link("Issue", 52082), "[#52082](https://github.com/cms-sw/cmssw/issues/52082)")
+        with patch.object(qa, "_rows", return_value=[dict(kind="PR", number=52802, title="BES Offline", state="open")]), \
+                patch.object(qa, "_github_data_reach", return_value=None):
+            text = "\n".join(qa._reported({"name": "ClusterAnalyzer"}, TAG))
+        self.assertIn("PR [#52802](https://github.com/cms-sw/cmssw/pull/52802) BES Offline (open)", text)
+
     def test_ib_time_is_geneva_time(self):
         self.assertEqual(qa._utc("CMSSW_20_1_X_2026-12-10-1100").strftime("%Y-%m-%dT%H:%M"), "2026-12-10T10:00")
         self.assertEqual(qa._utc("CMSSW_20_1_X_2026-07-10-1100").strftime("%Y-%m-%dT%H:%M"), "2026-07-10T09:00")

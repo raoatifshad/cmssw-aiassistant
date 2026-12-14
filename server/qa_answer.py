@@ -35,6 +35,11 @@ _OTHER_OBJECT_RE = re.compile(r"#\d+|\b\d{4,6}\b|\b\d+\.\d+\b|/")
 _PRONOUN_RE = re.compile(r"\b(?:they|them|it|this|these|that|those)\b", re.IGNORECASE)
 
 
+def _github_link(kind: str, number) -> str:
+    """'[#52802](https://github.com/cms-sw/cmssw/pull/52802)': a link only, nothing is fetched."""
+    return f"[#{number}](https://github.com/cms-sw/cmssw/{'issues' if kind == 'Issue' else 'pull'}/{number})"
+
+
 def is_follow_up(question: str) -> bool:
     """A follow-up about the QA answer just given: about "it/they" or with no object at all ("since when?"),
     never naming something else (an IB, a PR or issue number, a workflow, a path, "the latest")."""
@@ -122,7 +127,7 @@ def _related_prs(finding: dict, first: str, clean: str | None) -> list[str]:
     for r in rows:
         what = (", touched " + ", ".join(f"`{f.removeprefix('src/')}`" for f in r["naming"][:3])
                 if r["naming"] else f", touched {r['touched']} file(s) there")
-        lines.append(f"- #{r['number']} {r['title'] or ''} (merged {r['merged']}){what}")
+        lines.append(f"- {_github_link('PR', r['number'])} {r['title'] or ''} (merged {r['merged']}){what}")
     return lines
 
 
@@ -144,7 +149,7 @@ def _reported(finding: dict, since_tag: str, days: int = 2) -> list[str]:
         return [f"No cmssw issue or PR opened since {since} names `{name}` in our GitHub data"
                 + (f" (it reaches {reach})." if reach else ".")]
     return [f"GitHub issues and PRs opened since {since} that name `{name}`:"] + \
-        [f"- {r['kind']} #{r['number']} {r['title'] or ''} ({r['state'] or 'state unknown'})" for r in rows]
+        [f"- {r['kind']} {_github_link(r['kind'], r['number'])} {r['title'] or ''} ({r['state'] or 'state unknown'})" for r in rows]
 
 
 def latest_with_qa() -> str | None:
