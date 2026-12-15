@@ -703,7 +703,7 @@ def _row_limit(limit: int | None) -> int:
     return _UNCAPPED if limit is None else min(limit, MAX_ROWS)
 
 
-def get_failing_relvals(ib_tag: str, arch: str | None = None, limit: int | None = 50) -> list[dict]:
+def get_failing_relvals(ib_tag: str, arch: str | None = None, limit: int | None = 50, include_das_errors: bool = False) -> list[dict]:
     """Failed RelVals for an IB, including sub-IBs when given a primary tag. Excludes
     known_error=true workflows (e.g. "Grid-packs missing asan and non-asan shared
     libraries") to match the real CMSDT dashboard's own failing count/list, which
@@ -721,7 +721,10 @@ def get_failing_relvals(ib_tag: str, arch: str | None = None, limit: int | None 
     generate_shift_summary's diff then saw an empty "before" set for primary and
     reported an already-failing workflow as brand new -- a false "newly failing"
     alert. Per-node limiting guarantees every variant present gets its own fair
-    share of the cap instead of one variant starving the rest. limit=None: no cap."""
+    share of the cap instead of one variant starving the rest. limit=None: no cap.
+
+    include_das_errors=True also returns DAS_ERROR results (input files not found), which
+    the dashboard counts as failed; each row carries its `status`."""
     limit = _row_limit(limit)
     driver = get_driver()
     try:
@@ -730,8 +733,9 @@ def get_failing_relvals(ib_tag: str, arch: str | None = None, limit: int | None 
                 "MATCH (ib:IB) "
                 "WHERE (ib.tag = $t OR ib.parent_tag = $t) AND ($arch IS NULL OR ib.arch = $arch) "
                 "CALL (ib) { "
-                "  MATCH (ib)-[:RAN_RELVAL]->(rv:RelVal {status:'FAILED'}) "
-                "  WHERE coalesce(rv.known_error, false) = false "
+                "  MATCH (ib)-[:RAN_RELVAL]->(rv:RelVal) "
+                "  WHERE (rv.status = 'FAILED' AND coalesce(rv.known_error, false) = false) "
+                "     OR ($das AND rv.status = 'DAS_ERROR') "
                 "  RETURN rv "
                 "  ORDER BY rv.workflow_id "
                 "  LIMIT $lim "
@@ -739,10 +743,10 @@ def get_failing_relvals(ib_tag: str, arch: str | None = None, limit: int | None 
                 "OPTIONAL MATCH (rv)-[:HAS_EXCEPTION]->(exc:RelValException) "
                 "WITH ib, rv, collect(DISTINCT exc.step) AS raw_steps "
                 "RETURN ib.tag AS ib_tag, ib.variant AS variant, rv.name AS name, "
-                "rv.workflow_id AS workflow_id, rv.errors AS errors, rv.exitcode AS exitcode, "
+                "rv.workflow_id AS workflow_id, rv.errors AS errors, rv.exitcode AS exitcode, rv.status AS status, "
                 "[s IN raw_steps WHERE s IS NOT NULL] AS steps "
                 "ORDER BY ib.tag, rv.workflow_id",
-                {"t": ib_tag, "arch": arch, "lim": limit},
+                {"t": ib_tag, "arch": arch, "lim": limit, "das": include_das_errors},
             )]
     finally:
         driver.close()
@@ -1159,7 +1163,7 @@ def find_unittest_regressions(arch: str | None = None) -> dict:
 
 
 def single_ib_status(tag: str, arch: str) -> dict | None:
-    """Single-IB build_status/addon_status lookup by exact tag+arch -- the
+    """Single-IB build_status/addon_status/qa_status lookup by exact tag+arch -- the
     fallback-path counterpart to a bulk (tag, arch) status query, used when a
     variant has no build at a reference tag and variant_previous_tag resolved a
     substituted tag to look up instead. Shared by server.api_server's chat
@@ -1169,7 +1173,11 @@ def single_ib_status(tag: str, arch: str) -> dict | None:
         with driver.session() as session:
             row = session.run(
                 "MATCH (ib:IB {tag:$tag, arch:$arch}) "
-                "RETURN ib.build_status AS build_status, ib.addon_status AS addon_status",
+                "OPTIONAL MATCH (ib)-[:HAS_QA_RUN]->(qa:QARun) "
+                "OPTIONAL MATCH (qa)-[:HAS_QA_FINDING]->(dup:QAFinding {check:'dupDict'}) "
+                "WITH ib, count(DISTINCT qa) AS qa_runs, count(dup) AS dup_findings "
+                "RETURN ib.build_status AS build_status, ib.addon_status AS addon_status, "
+                "CASE WHEN qa_runs = 0 THEN null WHEN dup_findings > 0 THEN 'error' ELSE 'passed' END AS qa_status",
                 tag=tag, arch=arch,
             ).single()
     finally:

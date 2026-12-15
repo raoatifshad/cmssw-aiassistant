@@ -23,6 +23,8 @@ from server.api_server import (
     _issue_state_answer,
     _GITHUB_COVERAGE_CACHE,
     _condense_baseline_notes,
+    _condense_shift_summary_for_chat,
+    _group_variant_rows,
     _github_export_note,
     _tracked_failures_answer,
     _unittest_summary_answer,
@@ -572,14 +574,38 @@ class OpenItemsFixedTests(unittest.TestCase):
 
     def test_chat_digest_collapses_baseline_notes(self):
         section = ("#### Sub-IB baselines\n"
-                   "- `primary` has no RelVal build at `A` -- compared against its own previous build `B` instead.\n"
-                   "- `primary` has no UnitTest build at `A` -- compared against its own previous build `C` instead.\n"
-                   "- `HLT` has no build at `A` -- compared its Build/AddOn status against its own previous build `D` instead.\n"
+                   "- `primary` has no RelVal build at `A` -- compared against its own previous build `CMSSW_20_1_X_2026-12-11-2300` instead.\n"
+                   "- `primary` has no UnitTest build at `A` -- compared against its own previous build `CMSSW_20_1_X_2026-12-11-2300` instead.\n"
+                   "- `HLT` has no build at `A` -- compared its Build/AddOn status against its own previous build `CMSSW_20_1_HLT_X_2026-12-09-2300` instead.\n"
                    "- `ROOT6` has no previous RelVal build imported, so its current failures aren't shown as newly failing.")
         out = _condense_baseline_notes(section)
-        self.assertIn("own previous build, having none at the start of this window: `primary`, `HLT`.", out)
+        self.assertIn("compared with their own previous build: `primary` vs 2026-12-11-2300, `HLT` vs 2026-12-09-2300.", out)
         self.assertIn("`ROOT6` has no previous RelVal build imported", out)
         self.assertEqual(out.count("\n"), 2)
+
+    def test_chat_relval_rows_grouped_across_variants(self):
+        section = ("#### Newly failing RelVal workflows\n"
+                   "| Workflow | Name | Errors | Exit code | Variant | Recurrence | PR/Issue evidence |\n"
+                   "| --- | --- | ---: | ---: | --- | --- | --- |\n"
+                   "| `1.0` | A | 1 | 65 | DEVEL | 22 prior | |\n"
+                   "| `2.0` | B | 1 | 65 | DEVEL | 5 prior | |\n"
+                   "| `2.0` | B | 1 | 65 | ROOT6 | 3 prior | [PR #1](u) |\n"
+                   "| `2.0` | B | 1 | 139 | CLANG | 1 prior | |")
+        out = _group_variant_rows(section)
+        self.assertIn("| `1.0` | A | 1 | 65 | DEVEL | 22 prior |  |", out)
+        self.assertIn("| `2.0` | B | 1 | 65 | DEVEL, ROOT6 (2) | DEVEL: 5 prior; ROOT6: 3 prior | ROOT6: [PR #1](u) |", out)
+        self.assertIn("| `2.0` | B | 1 | 139 | CLANG | 1 prior |  |", out)
+        self.assertEqual(out.count("\n| `"), 3)
+
+    def test_chat_digest_counts_every_variant_but_shows_one_row(self):
+        row = "| `38551.85` | Hydjet | 0 | DAS error | {} |"
+        digest = ("## Shift summary: A -> B\n\n### `el9_amd64_gcc14`\n\n#### Resolved RelVal workflows\n"
+                  "| Workflow | Name | Errors | Exit code | Variant |\n| --- | --- | ---: | ---: | --- |\n"
+                  + "\n".join(row.format(v) for v in ("CLANG", "DEVEL", "ROOT6")))
+        out = _condense_shift_summary_for_chat(digest)
+        self.assertIn("resolved relval workflows: **3**", out)
+        self.assertIn("| CLANG, DEVEL, ROOT6 (3) |", out)
+        self.assertEqual(out.count("`38551.85`"), 1)
 
     @patch("server.api_server._latest_ib_records", return_value=[{"tag": "CMSSW_17_1_X_2026-11-03-2300"}])
     @patch("server.api_server.get_driver")

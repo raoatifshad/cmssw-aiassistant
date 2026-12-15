@@ -7073,7 +7073,9 @@ def _split_relval_diff(
     changed = {row["workflow_id"] for row in newly_failing} & set(previous)
     newly_failing = [
         {**row, "previous_failure": {"step": previous[row["workflow_id"]].get("step"),
-                                     "exitcode": previous[row["workflow_id"]].get("exitcode")}}
+                                     "exitcode": previous[row["workflow_id"]].get("exitcode"),
+                                     **({"status": previous[row["workflow_id"]]["status"]}
+                                        if previous[row["workflow_id"]].get("status") else {})}}
         if row["workflow_id"] in changed else row
         for row in newly_failing
     ]
@@ -7081,14 +7083,21 @@ def _split_relval_diff(
     return newly_failing, resolved
 
 
+def _relval_result_code(row: dict, exit_code_names: dict[int, str]) -> str:
+    """Exit code of a failing RelVal row, or "DAS error" (input files not found, nothing ran)."""
+    if row.get("status") == "DAS_ERROR":
+        return "DAS error"
+    return _format_exit_code(row["exitcode"], exit_code_names) if row.get("exitcode") else "0"
+
+
 def _relval_exit_code_cell(row: dict, exit_code_names: dict[int, str]) -> str:
     """Exit code of a failing RelVal row, plus "; was <old>" when the same workflow
     failed differently in the baseline build (see _split_relval_diff)."""
-    cell = _format_exit_code(row["exitcode"], exit_code_names) if row.get("exitcode") else "0"
+    cell = _relval_result_code(row, exit_code_names)
     previous = row.get("previous_failure")
     if previous:
-        if previous.get("exitcode") != row.get("exitcode"):
-            was = _format_exit_code(previous["exitcode"], exit_code_names) if previous.get("exitcode") else "0"
+        if previous.get("exitcode") != row.get("exitcode") or previous.get("status") != row.get("status"):
+            was = _relval_result_code(previous, exit_code_names)
         else:
             was = "same exit code"
         if previous.get("step") and previous.get("step") != row.get("step"):
@@ -7226,7 +7235,7 @@ def _relval_table(rows: list[dict], exit_code_names: dict[int, str]) -> list[str
     lines = ["| Workflow | Name | Errors | Exit code | Variant |", "| --- | --- | ---: | ---: | --- |"]
     lines.extend(
         f"| `{row['workflow_id']}` | {row['name']} | {row.get('errors') or 0} | "
-        f"{_format_exit_code(row['exitcode'], exit_code_names) if row.get('exitcode') else 0} | "
+        f"{_relval_result_code(row, exit_code_names)} | "
         f"{row.get('variant') or 'primary'} |"
         for row in rows
     )
@@ -7558,9 +7567,13 @@ def _build_and_addon_status(previous_tag: str, latest_tag: str) -> dict[tuple[st
         with driver.session() as session:
             rows = [dict(record) for record in session.run(
                 "MATCH (ib:IB) WHERE ib.tag IN $tags OR ib.parent_tag IN $tags "
+                "OPTIONAL MATCH (ib)-[:HAS_QA_RUN]->(qa:QARun) "
+                "OPTIONAL MATCH (qa)-[:HAS_QA_FINDING]->(dup:QAFinding {check:'dupDict'}) "
+                "WITH ib, count(DISTINCT qa) AS qa_runs, count(dup) AS dup_findings "
                 "RETURN ib.tag AS tag, ib.arch AS arch, coalesce(ib.variant, '') AS variant, "
                 "ib.parent_tag AS parent_tag, ib.build_status AS build_status, "
-                "ib.addon_status AS addon_status",
+                "ib.addon_status AS addon_status, "
+                "CASE WHEN qa_runs = 0 THEN null WHEN dup_findings > 0 THEN 'error' ELSE 'passed' END AS qa_status",
                 tags=[previous_tag, latest_tag],
             )]
     finally:
@@ -7643,6 +7656,40 @@ def _addon_shift_table(rows: list[dict]) -> list[str]:
     return _plain_shift_table(
         ["Name", "Errors", "Exit code"],
         [[_status_row_label(row), f"addon status: {row['status'] or 'unknown'}", "n/a"] for row in rows],
+    )
+
+
+def _sub_ibs_not_in_build(latest_tag: str, arch: str, present: set[str], days: int = 7) -> list[dict]:
+    """Sub-IBs built on `arch` in the `days` before a primary `latest_tag` but not in it, each with
+    its newest build, so a comparison says which flavours it leaves out instead of going silent."""
+    parts = _PRIMARY_IB_TAG_RE.match(latest_tag)
+    if not parts:
+        return []
+    major, minor, when = parts.groups()
+    try:
+        since = (datetime.strptime(when, "%Y-%m-%d-%H%M") - timedelta(days=days)).strftime("%Y-%m-%d-%H%M")
+    except ValueError:
+        return []
+    driver = get_driver()
+    try:
+        with driver.session() as session:
+            rows = [dict(record) for record in session.run(
+                "MATCH (ib:IB {arch:$arch}) WHERE ib.variant IS NOT NULL AND ib.tag STARTS WITH $prefix "
+                "AND right(ib.tag, 15) < $when AND right(ib.tag, 15) >= $since "
+                "WITH ib.variant AS variant, ib.tag AS tag ORDER BY right(tag, 15) DESC "
+                "RETURN variant, collect(tag)[0] AS tag ORDER BY variant",
+                arch=arch, prefix=f"CMSSW_{major}_{minor}_", when=when, since=since,
+            )]
+    finally:
+        driver.close()
+    return [row for row in rows if row["variant"] not in present]
+
+
+def _qa_shift_table(rows: list[dict]) -> list[str]:
+    return _plain_shift_table(
+        ["Name", "Errors"],
+        [[_status_row_label(row), "Q/A (duplicate dictionary check): "
+          + ("duplicates found" if row["status"] == "error" else "clean")] for row in rows],
     )
 
 
@@ -7729,8 +7776,9 @@ def generate_shift_summary(latest_tag: str, previous_tag: str, arch: str | None 
     for one_arch in architectures:
         sub_ib_notes: list[str] = []
 
-        before_rows = get_failing_relvals(previous_tag, arch=one_arch, limit=None)
-        after_rows = get_failing_relvals(latest_tag, arch=one_arch, limit=None)
+        # DAS errors too: the dashboard counts them as failed
+        before_rows = get_failing_relvals(previous_tag, arch=one_arch, limit=None, include_das_errors=True)
+        after_rows = get_failing_relvals(latest_tag, arch=one_arch, limit=None, include_das_errors=True)
         before_by_variant = _group_relvals_by_variant(before_rows)
         after_by_variant = _group_relvals_by_variant(after_rows)
         # "Did this variant's IB node exist at all at previous_tag/latest_tag" (any
@@ -7748,7 +7796,7 @@ def generate_shift_summary(latest_tag: str, previous_tag: str, arch: str | None 
             variant_before, note, has_baseline = _variant_diff_baseline(
                 variant, one_arch, previous_tag, before_by_variant, after_by_variant,
                 set(before_ran_by_variant),
-                lambda tag, arch: get_failing_relvals(tag, arch=arch, limit=None), "RelVal",
+                lambda tag, arch: get_failing_relvals(tag, arch=arch, limit=None, include_das_errors=True), "RelVal",
                 latest_tag=latest_tag,
             )
             if note:
@@ -7811,6 +7859,8 @@ def generate_shift_summary(latest_tag: str, previous_tag: str, arch: str | None 
         resolved_build: list[dict] = []
         newly_failing_addon: list[dict] = []
         resolved_addon: list[dict] = []
+        newly_failing_qa: list[dict] = []
+        resolved_qa: list[dict] = []
         for variant in sorted(set(before_status_by_variant) | set(after_status_by_variant)):
             before_entry, note, has_baseline = _variant_status_entry(
                 variant, one_arch, previous_tag, before_status_by_variant, after_status_by_variant,
@@ -7840,6 +7890,14 @@ def generate_shift_summary(latest_tag: str, previous_tag: str, arch: str | None 
                 newly_failing_addon.append(na)
             if ra:
                 resolved_addon.append(ra)
+            qa_before = before_entry.get("qa_status") if before_entry else None
+            if qa_before and after_entry.get("qa_status"):
+                # QA logs not imported on either side: no Q/A claim either way
+                nq, rq = _status_diff_rows(qa_before, after_entry["qa_status"], one_arch, variant)
+                if nq:
+                    newly_failing_qa.append(nq)
+                if rq:
+                    resolved_qa.append(rq)
 
         coverage_notes = _digest_coverage_notes(
             latest_tag, before_ran_by_variant, after_ran_by_variant,
@@ -7859,6 +7917,9 @@ def generate_shift_summary(latest_tag: str, previous_tag: str, arch: str | None 
             "newly_failing_unittests": newly_failing_unittests, "resolved_unittests": resolved_unittests,
             "newly_failing_build": newly_failing_build, "resolved_build": resolved_build,
             "newly_failing_addon": newly_failing_addon, "resolved_addon": resolved_addon,
+            "newly_failing_qa": newly_failing_qa, "resolved_qa": resolved_qa,
+            "not_built": _sub_ibs_not_in_build(latest_tag, one_arch, set(after_status_by_variant))
+            if after_status_by_variant else [],
         })
         for row in newly_failing_arch:
             newly_failing_by_workflow.setdefault((row["workflow_id"], row.get("ib_tag"), one_arch), row)
@@ -7898,6 +7959,10 @@ def generate_shift_summary(latest_tag: str, previous_tag: str, arch: str | None 
         if arch_result["sub_ib_notes"]:
             lines.extend(["", "#### Sub-IB baselines"])
             lines.extend(f"- {note}" for note in arch_result["sub_ib_notes"])
+        if arch_result["not_built"]:
+            lines.extend(["", f"#### Sub-IBs not built in {latest_tag}"])
+            lines.extend(f"- `{row['variant']}`: not compared here; its latest build is `{row['tag']}`."
+                         for row in arch_result["not_built"])
         lines.extend(["", "#### Newly failing RelVal workflows"])
         lines.extend(_newly_failing_relval_table(
             arch_result["newly_failing_relvals"], exit_code_names, evidence, one_arch))
@@ -7921,6 +7986,13 @@ def generate_shift_summary(latest_tag: str, previous_tag: str, arch: str | None 
         lines.extend(_addon_shift_table(arch_result["newly_failing_addon"]))
         lines.extend(["", "#### Resolved AddOn"])
         lines.extend(_addon_shift_table(arch_result["resolved_addon"]))
+        # only when something changed: the Shift Console has no Q/A category
+        if arch_result["newly_failing_qa"]:
+            lines.extend(["", "#### Newly failing Q/A"])
+            lines.extend(_qa_shift_table(arch_result["newly_failing_qa"]))
+        if arch_result["resolved_qa"]:
+            lines.extend(["", "#### Resolved Q/A"])
+            lines.extend(_qa_shift_table(arch_result["resolved_qa"]))
 
     lines.extend([
         "",
@@ -8568,18 +8640,17 @@ def _condense_baseline_notes(section: str) -> str:
     (found 2026-11-04), one line per variant and data type. Lines saying a variant has no baseline at
     all stay, since they say what is not compared. The Shift Console keeps the full notes."""
     heading, *notes = section.split("\n")
-    variants: list[str] = []
+    variants: dict[str, str] = {}
     kept = []
     for note in notes:
-        match = re.match(r"- `([^`]+)` has no \w*\s*build at .*own previous build", note)
+        match = re.match(r"- `([^`]+)` has no \w*\s*build at .*own previous build(?: `[^`]*?_X_([\d-]+)`)?", note)
         if match:
-            if match.group(1) not in variants:
-                variants.append(match.group(1))
+            variants.setdefault(match.group(1), match.group(2) or "")
         elif note.strip():
             kept.append(note)
     if variants:
-        kept.insert(0, "- Compared with their own previous build, having none at the start of this window: "
-                       + ", ".join(f"`{variant}`" for variant in variants) + ".")
+        kept.insert(0, "- Not built at the start of this window, so compared with their own previous build: "
+                       + ", ".join(f"`{variant}` vs {when}" if when else f"`{variant}`" for variant, when in variants.items()) + ".")
     return "\n".join([heading, *kept])
 
 
@@ -8628,9 +8699,13 @@ def _condense_shift_summary_for_chat(markdown: str) -> str:
             if not sub_heading_match:
                 continue
             if not _is_empty_digest_table(sub[sub_heading_match.end():]):
-                kept_subs.append(_condense_baseline_notes(sub.rstrip()) if sub_heading_match.group(1) == "Sub-IB baselines"
-                                 else _cap_digest_table_rows(sub.rstrip()))
                 section = sub_heading_match.group(1)
+                if section == "Sub-IB baselines":
+                    kept_subs.append(_condense_baseline_notes(sub.rstrip()))
+                elif section.endswith("RelVal workflows"):
+                    kept_subs.append(_cap_digest_table_rows(_group_variant_rows(sub.rstrip())))
+                else:
+                    kept_subs.append(_cap_digest_table_rows(sub.rstrip()))
                 rows = sum(1 for line in sub.splitlines() if line.startswith("| ") and not line.startswith("| ---")) - 1
                 if section.startswith(("Newly failing", "Resolved")) and rows > 0:
                     counts[section] = counts.get(section, 0) + rows
@@ -8682,6 +8757,49 @@ def _cap_all_tables(text: str, keep: int = 15) -> str:
 
 
 _CHAT_DIGEST_ROWS = 15
+_PER_VARIANT_COLUMNS = {"Variant", "Recurrence", "PR/Issue evidence"}
+
+
+def _group_variant_rows(section_text: str) -> str:
+    """One row per failure in a chat RelVal table: rows that differ only in their
+    variant (and its own recurrence/evidence) become one row naming every variant.
+    Per-variant cells that differ are kept, each prefixed with its variant."""
+    lines = section_text.splitlines()
+    header_at = next((i for i, line in enumerate(lines)
+                      if line.startswith("| ") and i + 1 < len(lines) and lines[i + 1].startswith("| ---")), None)
+    if header_at is None:
+        return section_text
+    headers = [cell.strip() for cell in lines[header_at].strip().strip("|").split("|")]
+    if "Variant" not in headers:
+        return section_text
+    variant_at = headers.index("Variant")
+    per_variant = [i for i, name in enumerate(headers) if name in _PER_VARIANT_COLUMNS and i != variant_at]
+    end = header_at + 2
+    while end < len(lines) and lines[end].startswith("| "):
+        end += 1
+    groups: dict[tuple, list[list[str]]] = {}
+    for line in lines[header_at + 2:end]:
+        cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
+        if len(cells) != len(headers):
+            return section_text
+        key = tuple(cell for i, cell in enumerate(cells) if i != variant_at and i not in per_variant)
+        groups.setdefault(key, []).append(cells)
+    if all(len(rows) == 1 for rows in groups.values()):
+        return section_text
+    merged = []
+    for rows in groups.values():
+        cells = list(rows[0])
+        if len(rows) > 1:
+            variants = [row[variant_at] for row in rows]
+            cells[variant_at] = ", ".join(variants) + f" ({len(variants)})"
+            for i in per_variant:
+                values = [(row[variant_at], row[i]) for row in rows if row[i]]
+                if not values or (len(values) == len(rows) and len({value for _, value in values}) == 1):
+                    cells[i] = values[0][1] if values else ""
+                else:
+                    cells[i] = "; ".join(f"{variant}: {value}" for variant, value in values)
+        merged.append("| " + " | ".join(cells) + " |")
+    return "\n".join(lines[: header_at + 2] + merged + lines[end:])
 
 
 def _cap_digest_table_rows(section_text: str) -> str:
@@ -16921,6 +17039,14 @@ _SERIES_WINDOW_STATUS_RE = re.compile(r"\b(?:status|summary|summari[sz]e|overvie
                                       r"\b(?:this|last|past)\s+(?:week|\d+\s+days)\b(?=.*\b(?:status|summary|overview|report|update)\b)", re.IGNORECASE)
 
 
+_COMPARE_ONE_BUILD_RE = re.compile(
+    r"\s*(?:please\s+|can\s+you\s+)?compare\s+(?:(?P<tag>CMSSW_\d+_\d+_X_\d{4}-\d{2}-\d{2}-\d{4})|the\s+(?:latest|newest|last)\s+(?:ib|build))"
+    r"(?:\s+(?:with|to|against|and|vs\.?)\s+(?:the\s+|its\s+)?(?:previous|last|prior|preceding|one\s+before)(?:\s+(?:one|ib|build))?)?"
+    r"(?:\s+(?:on|for)\s+(?P<arch>(?:el|fc|slc|cc|cs)\d+_\w+?_gcc\d+))?\s*[?.!]*\s*",
+    re.IGNORECASE,
+)
+
+
 def _shift_question_rewrite(question: str) -> str | None:
     """Natural shifter phrasings that reached a dead end or a wrong handler in the 2026-11-04 test pass,
     rewritten to the question the existing handlers answer. Nothing here looks at results."""
@@ -16933,7 +17059,12 @@ def _shift_question_rewrite(question: str) -> str | None:
     normalized = _normalize_terse_words(question)
     if normalized != question:
         return _shift_question_rewrite(normalized) or normalized
-    since_tag = re.search(r"\b(?:new|changed?|different|happened)\b[^?]*\bsince\s+(?:the\s+)?(CMSSW_\w+?_X_\d{4}-\d{2}-\d{2}-\d{4})", question, re.IGNORECASE)
+    one_build = _COMPARE_ONE_BUILD_RE.fullmatch(question)
+    if one_build:
+        # one IB to compare: each flavour against its own previous build, the digest's pairing
+        where = f" on {one_build.group('arch')}" if one_build.group("arch") else ""
+        return f"what changed in {one_build.group('tag') or 'the latest IB'} since the previous IB{where}"
+    since_tag =re.search(r"\b(?:new|changed?|different|happened)\b[^?]*\bsince\s+(?:the\s+)?(CMSSW_\w+?_X_\d{4}-\d{2}-\d{2}-\d{4})", question, re.IGNORECASE)
     if since_tag:
         # "what's new since the 11-03-2300 build?" (found 2026-11-05: the digest *ending* at that build, 11-03-1100 -> 11-03-2300)
         series = re.match(r"CMSSW_(\d+)_(\d+)", since_tag.group(1))
