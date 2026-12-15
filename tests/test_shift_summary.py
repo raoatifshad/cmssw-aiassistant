@@ -197,6 +197,12 @@ def _failing_row(workflow_id="140.51", name="RunMuonEG2022C", variant=None, erro
 
 
 class GenerateShiftSummaryTests(unittest.TestCase):
+    def setUp(self):
+        # the sub-IBs-not-built lookup reads the graph; these tests are about the diff
+        patcher = patch("server.api_server._sub_ibs_not_in_build", return_value=[])
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def test_recurrence_counts_only_the_same_variant_and_arch(self):
         """Found live 2026-10-15: CLANG workflow 1.0 newly failed with a new LogicError
         (exit 18944) and was shown as "Failed in 7 prior build(s) this series" -- those
@@ -284,7 +290,7 @@ class GenerateShiftSummaryTests(unittest.TestCase):
         recurrence, find_prs, search_c, get_relval_ids, get_ut_names
     ):
         new_row = _failing_row()
-        get_failing.side_effect = lambda tag, arch=None, limit=None: (
+        get_failing.side_effect = lambda tag, arch=None, limit=None, include_das_errors=False: (
             [] if tag == "CMSSW_20_1_X_2026-08-19-1100" else [new_row]
         )
         # Positive proof the primary variant existed (ran, any status) at BOTH tags,
@@ -349,7 +355,7 @@ class GenerateShiftSummaryTests(unittest.TestCase):
         recurrence, find_prs, search_c, get_relval_ids, get_ut_names
     ):
         new_row = _failing_row(workflow_id="999.0", name="BrandNewWorkflow")
-        get_failing.side_effect = lambda tag, arch=None, limit=None: (
+        get_failing.side_effect = lambda tag, arch=None, limit=None, include_das_errors=False: (
             [] if tag == "CMSSW_20_1_X_2026-08-19-1100" else [new_row]
         )
         get_relval_ids.return_value = [{"variant": None, "workflow_id": "0.0"}]
@@ -381,7 +387,7 @@ class GenerateShiftSummaryTests(unittest.TestCase):
         recurrence, find_prs, search_c, get_relval_ids, get_ut_names
     ):
         resolved_row = _failing_row(workflow_id="1.0", name="OldFlakyWorkflow")
-        get_failing.side_effect = lambda tag, arch=None, limit=None: (
+        get_failing.side_effect = lambda tag, arch=None, limit=None, include_das_errors=False: (
             [resolved_row] if tag == "CMSSW_20_1_X_2026-08-19-1100" else []
         )
         # "Resolved" now requires positive proof the workflow actually ran at latest_tag
@@ -420,7 +426,7 @@ class GenerateShiftSummaryTests(unittest.TestCase):
         # a real deployment: 140.051 appeared 6 times in one table).
         primary_row = _failing_row(workflow_id="140.051", variant=None, errors=120)
         nonlto_row = _failing_row(workflow_id="140.051", variant="NONLTO", errors=121)
-        get_failing.side_effect = lambda tag, arch=None, limit=None: (
+        get_failing.side_effect = lambda tag, arch=None, limit=None, include_das_errors=False: (
             [primary_row, nonlto_row] if tag == "CMSSW_20_1_X_2026-08-19-1100" else []
         )
         # Both variants' tracks genuinely ran (and passed) at latest_tag.
@@ -450,7 +456,7 @@ class GenerateShiftSummaryTests(unittest.TestCase):
         recurrence, find_prs, search_c, get_relval_ids, get_ut_names
     ):
         new_row = _failing_row()
-        get_failing.side_effect = lambda tag, arch=None, limit=None: (
+        get_failing.side_effect = lambda tag, arch=None, limit=None, include_das_errors=False: (
             [] if tag == "CMSSW_20_1_X_2026-08-19-1100" else [new_row]
         )
         get_relval_ids.return_value = [{"variant": None, "workflow_id": "0.0"}]
@@ -561,6 +567,55 @@ class GenerateShiftSummaryTests(unittest.TestCase):
 
     @patch("server.api_server.get_unittest_names", return_value=[])
     @patch("server.api_server.get_relval_workflow_ids", return_value=[])
+    @patch("server.api_server.diff_warnings", return_value=EMPTY_WARNINGS_DIFF)
+    @patch("server.api_server.get_failing_relvals", return_value=[])
+    @patch("server.api_server._ib_pair_architectures", return_value=["el9_amd64_gcc14"])
+    @patch("server.api_server.get_exit_code_names", return_value={})
+    @patch("server.api_server.get_failing_unittests", return_value=[])
+    @patch("server.api_server._build_and_addon_status")
+    def test_qa_section_only_when_both_sides_have_qa_logs(self, build_and_addon_status, *_mocks):
+        def entry(tag, variant, qa):
+            return {"tag": tag, "arch": "el9_amd64_gcc14", "variant": variant,
+                    "parent_tag": None if not variant else tag.replace(f"_{variant}_X_", "_X_"),
+                    "build_status": "passed", "addon_status": "passed", "qa_status": qa}
+        before, after = "CMSSW_20_1_X_2026-12-13-0000", "CMSSW_20_1_X_2026-12-13-2300"
+        build_and_addon_status.return_value = {
+            (before, "el9_amd64_gcc14"): entry(before, "", "passed"),
+            (after, "el9_amd64_gcc14"): entry(after, "", "error"),
+            ("CMSSW_20_1_ROOT6_X_2026-12-13-0000", "el9_amd64_gcc14"): entry("CMSSW_20_1_ROOT6_X_2026-12-13-0000", "ROOT6", None),
+            ("CMSSW_20_1_ROOT6_X_2026-12-13-2300", "el9_amd64_gcc14"): entry("CMSSW_20_1_ROOT6_X_2026-12-13-2300", "ROOT6", "error"),
+        }
+        markdown = generate_shift_summary(after, before)
+        self.assertIn("#### Newly failing Q/A", markdown)
+        self.assertIn("| el9_amd64_gcc14 | Q/A (duplicate dictionary check): duplicates found |", markdown)
+        # ROOT6 had no QA logs imported before: no claim it newly failed
+        self.assertNotIn("el9_amd64_gcc14 (ROOT6) | Q/A", markdown)
+        self.assertNotIn("#### Resolved Q/A", markdown)
+
+    @patch("server.api_server.get_unittest_names", return_value=[])
+    @patch("server.api_server.get_relval_workflow_ids", return_value=[])
+    @patch("server.api_server.diff_warnings", return_value=EMPTY_WARNINGS_DIFF)
+    @patch("server.api_server.get_failing_relvals", return_value=[])
+    @patch("server.api_server._ib_pair_architectures", return_value=["el9_amd64_gcc14"])
+    @patch("server.api_server.get_exit_code_names", return_value={})
+    @patch("server.api_server.get_failing_unittests", return_value=[])
+    @patch("server.api_server._build_and_addon_status")
+    def test_sub_ibs_missing_from_the_build_are_named_with_their_latest_build(self, build_and_addon_status, *_mocks):
+        latest = "CMSSW_20_1_X_2026-12-14-1100"
+        build_and_addon_status.return_value = {
+            (latest, "el9_amd64_gcc14"): {"tag": latest, "arch": "el9_amd64_gcc14", "variant": "", "parent_tag": None,
+                                          "build_status": "passed", "addon_status": "passed", "qa_status": None},
+        }
+        with patch("server.api_server._variant_previous_tag", return_value=None), \
+                patch("server.api_server._sub_ibs_not_in_build",
+                      return_value=[{"variant": "CLANG", "tag": "CMSSW_20_1_CLANG_X_2026-12-13-2300"}]) as not_built:
+            markdown = generate_shift_summary(latest, "CMSSW_20_1_X_2026-12-13-2300")
+        not_built.assert_called_once_with(latest, "el9_amd64_gcc14", {""})
+        self.assertIn(f"#### Sub-IBs not built in {latest}", markdown)
+        self.assertIn("- `CLANG`: not compared here; its latest build is `CMSSW_20_1_CLANG_X_2026-12-13-2300`.", markdown)
+
+    @patch("server.api_server.get_unittest_names", return_value=[])
+    @patch("server.api_server.get_relval_workflow_ids", return_value=[])
     @patch("server.api_server.search_concepts", return_value=[])
     @patch("server.api_server.get_relval_exception_evidence", return_value=[])
     @patch("server.api_server.get_relval_recurrence", return_value={"total_appearances": 0})
@@ -586,7 +641,7 @@ class GenerateShiftSummaryTests(unittest.TestCase):
         # get_failing_relvals(latest_tag, ...) pulls CPP23 in via parent_tag matching
         # (so it's queried with the PRIMARY latest_tag, not CPP23's own tag) -- only
         # the fallback path queries CPP23's own specific tag directly.
-        get_failing.side_effect = lambda tag, arch=None, limit=None: (
+        get_failing.side_effect = lambda tag, arch=None, limit=None, include_das_errors=False: (
             [cpp23_row] if tag in ("CMSSW_20_1_X_2026-08-19-2300", "CMSSW_20_1_CPP23_X_2026-08-15-1100")
             else []
         )
@@ -629,7 +684,7 @@ class GenerateShiftSummaryTests(unittest.TestCase):
         new_variant_row["ib_tag"] = "CMSSW_20_1_G4ADEPT_X_2026-08-19-2300"
         # G4ADEPT is pulled in via parent_tag matching, so it's returned for the
         # PRIMARY latest_tag query, not its own tag.
-        get_failing.side_effect = lambda tag, arch=None, limit=None: (
+        get_failing.side_effect = lambda tag, arch=None, limit=None, include_das_errors=False: (
             [new_variant_row] if tag == "CMSSW_20_1_X_2026-08-19-2300" else []
         )
 
@@ -717,3 +772,29 @@ class DigestCoverageNoteTests(unittest.TestCase):
         self.assertEqual(_digest_coverage_notes(tag, {}, {}, {}, {}, latest_has_build=False),
                          [f"Build: `{tag}` has no build on this architecture yet, so nothing here is compared."])
         self.assertEqual(_digest_coverage_notes(tag, {"": {"1.0"}}, {"": {"1.0"}}, {}, {}, latest_has_build=True), [])
+
+
+class OneBuildComparisonTests(unittest.TestCase):
+    def test_compare_one_build_becomes_its_digest_against_the_previous_builds(self):
+        from server.api_server import _shift_question_rewrite
+        tag = "CMSSW_20_1_X_2026-12-13-2300"
+        for question in (f"compare {tag}", f"compare {tag} with the previous IB", f"Compare {tag} to the previous build?",
+                         f"compare {tag} with the previous one"):
+            self.assertEqual(_shift_question_rewrite(question), f"what changed in {tag} since the previous IB", question)
+        self.assertEqual(_shift_question_rewrite(f"compare {tag} with the previous IB on el9_amd64_gcc14"),
+                         f"what changed in {tag} since the previous IB on el9_amd64_gcc14")
+        for question in ("compare the latest IB", "compare the latest IB with the previous one"):
+            self.assertEqual(_shift_question_rewrite(question), "what changed in the latest IB since the previous IB", question)
+
+    def test_two_builds_or_a_flavour_are_left_alone(self):
+        from server.api_server import _COMPARE_ONE_BUILD_RE
+        self.assertIsNone(_COMPARE_ONE_BUILD_RE.fullmatch(
+            "compare CMSSW_20_1_X_2026-12-13-2300 with CMSSW_20_1_X_2026-12-14-1100"))
+        self.assertIsNone(_COMPARE_ONE_BUILD_RE.fullmatch("compare the latest CLANG IB with the previous one"))
+        self.assertIsNone(_COMPARE_ONE_BUILD_RE.fullmatch("compare CMSSW_20_1_CLANG_X_2026-12-13-2300"))
+
+    def test_das_error_is_named_in_the_exit_code_cell(self):
+        from server.api_server import _relval_exit_code_cell
+        self.assertEqual(_relval_exit_code_cell({"status": "DAS_ERROR", "exitcode": 1}, {}), "DAS error")
+        changed = {"status": "FAILED", "exitcode": 256, "previous_failure": {"step": None, "exitcode": 1, "status": "DAS_ERROR"}}
+        self.assertEqual(_relval_exit_code_cell(changed, {}), "256; was DAS error")
