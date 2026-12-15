@@ -45,6 +45,7 @@ import os
 import signal
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -324,7 +325,8 @@ def job_commands() -> str:
 
 
 def job_warmup() -> str:
-    run([PY, "ingestion/warm_page_cache.py"], timeout_s=30 * 60)
+    # after the nightly backup restart the cache is cold: a full read takes over 30 min
+    run([PY, "ingestion/warm_page_cache.py"], timeout_s=90 * 60)
     return "page cache warmed"
 
 
@@ -354,27 +356,46 @@ def due_jobs(state: dict, now: dt.datetime) -> list[str]:
     return due
 
 
-def run_job(name: str, state: dict) -> bool:
-    entry = state.setdefault(name, {})
-    entry["tried_at"] = dt.datetime.now().isoformat(timespec="seconds")
-    started = time.time()
-    log(f"-- {name}")
+def _run_steps(name: str, state: dict) -> tuple[str, bool]:
     try:
         if name in ("testlogs", "github"):
-            result = (job_testlogs if name == "testlogs" else job_github)(state)
-        else:
-            result = REFRESH_JOBS[name]()
-        ok = True
+            return (job_testlogs if name == "testlogs" else job_github)(state), True
+        return REFRESH_JOBS[name](), True
     except StepFailed as exc:
-        result, ok = f"FAILED ({exc})", False
+        return f"FAILED ({exc})", False
     except Exception as exc:   # a bug in one job must not stop the worker
-        result, ok = f"FAILED ({type(exc).__name__}: {exc})", False
-    entry.update(result=result, ok=ok, seconds=round(time.time() - started))
+        return f"FAILED ({type(exc).__name__}: {exc})", False
+
+
+def _record(name: str, state: dict, tried_at: str, seconds: int, result: str, ok: bool) -> bool:
+    entry = state.setdefault(name, {})
+    entry.update(tried_at=tried_at, result=result, ok=ok, seconds=seconds)
     if ok:
-        entry["ok_at"] = entry["tried_at"]
-    log(f"== {name}: {result} ({entry['seconds']} s)")
+        entry["ok_at"] = tried_at
+    log(f"== {name}: {result} ({seconds} s)")
     save_state(state)
     return ok
+
+
+def run_job(name: str, state: dict) -> bool:
+    tried_at = dt.datetime.now().isoformat(timespec="seconds")
+    started = time.time()
+    log(f"-- {name}")
+    result, ok = _run_steps(name, state)
+    return _record(name, state, tried_at, round(time.time() - started), result, ok)
+
+
+def start_in_background(name: str) -> dict:
+    """Runs a job in a thread; the main loop records its result (only it writes the state)."""
+    outcome = {"tried_at": dt.datetime.now().isoformat(timespec="seconds")}
+    log(f"-- {name} (in the background)")
+
+    def work() -> None:
+        started = time.time()
+        result, ok = _run_steps(name, {})
+        outcome.update(seconds=round(time.time() - started), result=result, ok=ok)
+    threading.Thread(target=work, name=name, daemon=True).start()
+    return outcome
 
 
 def _stop(signum, frame) -> None:
@@ -389,10 +410,13 @@ def main(argv: list[str]) -> int:
         f"test logs every {TESTLOGS_EVERY}")
     # podman stop sends SIGTERM; as PID 1 Python ignores it unless handled
     signal.signal(signal.SIGTERM, _stop)
-    # before the imports: the chat is used at once, the imports can wait a few minutes
-    run_job("warmup", load_state())
+    # a cold cache can take over an hour to read: the imports must not wait for it
+    warmup = start_in_background("warmup")
     while True:
         state = load_state()
+        if warmup and "ok" in warmup:
+            _record("warmup", state, warmup["tried_at"], warmup["seconds"], warmup["result"], warmup["ok"])
+            warmup = None
         for name in due_jobs(state, dt.datetime.now()):
             run_job(name, state)
         time.sleep(60)

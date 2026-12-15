@@ -8,6 +8,7 @@ import os
 import signal
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -66,15 +67,48 @@ class WarmupTests(unittest.TestCase):
     def test_warmup_is_never_a_scheduled_job(self):
         self.assertNotIn("warmup", worker.due_jobs({}, AT("2026-11-16T15:00:00")))
 
-    def test_start_warms_first_then_runs_the_due_jobs(self):
-        ran = []
+    def test_start_warms_in_the_background_and_runs_the_due_jobs_at_once(self):
+        ran, started = [], []
         with patch.object(worker, "run_job", side_effect=lambda name, state: ran.append(name)), \
+             patch.object(worker, "start_in_background", side_effect=lambda name: started.append(name) or {}), \
              patch.object(worker, "load_state", return_value={}), patch.object(worker, "log"), \
              patch.object(worker.signal, "signal"), patch.object(worker.time, "sleep", side_effect=StopIteration):
             with self.assertRaises(StopIteration):
                 worker.main(["worker.py"])
-        self.assertEqual(ran[0], "warmup")
-        self.assertIn("testlogs", ran[1:])
+        self.assertEqual(started, ["warmup"])
+        self.assertIn("testlogs", ran)
+        self.assertNotIn("warmup", ran)
+
+    def test_the_main_loop_records_the_background_warmup_result(self):
+        saved = []
+        outcome = {"tried_at": "2026-11-16T03:13:08", "seconds": 2400, "result": "page cache warmed", "ok": True}
+        sleeps = iter([None, StopIteration])
+
+        def sleep(_):
+            step = next(sleeps)
+            if step is StopIteration:
+                raise StopIteration
+        with patch.object(worker, "start_in_background", return_value=outcome), \
+             patch.object(worker, "due_jobs", return_value=[]), patch.object(worker, "load_state", side_effect=lambda: {}), \
+             patch.object(worker, "save_state", side_effect=lambda state: saved.append(dict(state))), \
+             patch.object(worker, "log"), patch.object(worker.signal, "signal"), \
+             patch.object(worker.time, "sleep", side_effect=sleep):
+            with self.assertRaises(StopIteration):
+                worker.main(["worker.py"])
+        self.assertEqual(len(saved), 1)
+        self.assertEqual(saved[0]["warmup"]["ok_at"], "2026-11-16T03:13:08")
+        self.assertEqual(saved[0]["warmup"]["seconds"], 2400)
+
+    def test_background_job_reports_its_outcome(self):
+        with patch.object(worker, "job_warmup", side_effect=worker.StepFailed("timed out after 90 min: x")), \
+             patch.dict(worker.REFRESH_JOBS, {"warmup": lambda: worker.job_warmup()}), patch.object(worker, "log"):
+            outcome = worker.start_in_background("warmup")
+            for _ in range(100):
+                if "ok" in outcome:
+                    break
+                time.sleep(0.01)
+        self.assertFalse(outcome["ok"])
+        self.assertIn("timed out after 90 min", outcome["result"])
 
 
 class HourlyCmsrepoTests(unittest.TestCase):
