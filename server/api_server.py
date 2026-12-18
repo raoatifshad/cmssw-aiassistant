@@ -9850,6 +9850,7 @@ def _topic_phrase_answer(question: str) -> str | None:
 
 WORKER_STATE_FILE = os.getenv("WORKER_STATE_FILE", "")   # the VM worker's state.json; unset = no worker
 WORKER_FAILING_HOURS = 3
+WORKER_SPEED_ONLY_JOBS = {"warmup"}   # only make answers faster: shown, but the worker stays ok
 
 
 def _worker_health() -> dict | None:
@@ -9866,14 +9867,16 @@ def _worker_health() -> dict | None:
     # job times are the worker's local time: compare them with its newest run, not with this clock
     tried = [job.get("tried_at") for job in state.values() if job.get("tried_at")]
     newest = datetime.fromisoformat(max(tried)) if tried else None
-    failing = {}
+    failing, speed_only = {}, {}
     for name, job in state.items():
         if job.get("ok") is False:
             ok_at = datetime.fromisoformat(job["ok_at"]) if job.get("ok_at") else None
             if ok_at is None or newest is None or newest - ok_at > timedelta(hours=WORKER_FAILING_HOURS):
-                failing[name] = {"last_ok": job.get("ok_at"), "result": job.get("result")}
+                bucket = speed_only if name in WORKER_SPEED_ONLY_JOBS else failing
+                bucket[name] = {"last_ok": job.get("ok_at"), "result": job.get("result")}
     stopped = stale_min > 60
     return {"ok": not failing and not stopped, "failing": failing,
+            **({"speed_only_failing": speed_only} if speed_only else {}),
             "state_updated_min_ago": stale_min, **({"stopped": True} if stopped else {})}
 
 
