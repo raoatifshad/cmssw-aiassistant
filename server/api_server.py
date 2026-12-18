@@ -58,7 +58,7 @@ from server import test_log_ingest  # noqa: E402
 from graph.analytics import _github_data_reach, default_ib, neighbour_build, newest_complete_primary, partial_builds, pr_files, pr_origin, relval_counts  # noqa: E402
 from graph.github_reader import read_github_item, read_pr_changes  # noqa: E402
 from graph.tools import _run_query  # noqa: E402
-from server import answer_stats, build_answers, build_form, cant_answer, cause_pipeline, flavours, github_ask, investigation, item_form, model_breaker, question_answers, question_form  # noqa: E402
+from server import answer_stats, build_answers, build_form, cant_answer, cause_pipeline, flavours, github_ask, investigation, item_form, model_breaker, question_answers, question_form, word_lists  # noqa: E402
 # the investigation skips DEFAULT_MODEL for a while after it failed several times in a row
 _investigation_breaker = model_breaker.Breaker("AI investigation")
 # DEFAULT_MODEL's first investigation step slower than this: REVIEW_MODEL does the rest of that investigation
@@ -10626,6 +10626,66 @@ _SANITIZER_FRAME_RE = re.compile(r"#\d+\s+(?:0x[0-9a-fA-F]+\s+)?in\s+([\w:~]+)")
 # the report's headline ("attempting free on address which was not malloc()-ed"), without the address: Issue titles quote it, e.g. #45670
 # (found 2026-11-10, item E4: never searched, so an unrelated ROOT Issue was shown as the report)
 _SANITIZER_HEADLINE_RE = re.compile(r"\b(?:Address|Leak|Thread|Memory)Sanitizer:\s*(.+?)(?=:?\s*0x[0-9a-fA-F]|\s+\(|\s+in\s+thread\b|\s*$)", re.MULTILINE)
+# what CMSSW writes into every exception of a kind ("Attempted to open logical file", '<class name="whatever"/>'): never a search term or a name
+_FIXED_MESSAGE_TEXT = tuple(" ".join(text.split()) for _, text in word_lists.pair_list("cmssw_fixed_message_text"))
+_FIXED_TEXT_RE = re.compile("|".join(re.escape(text).replace(r"\ ", r"\s+") for text in sorted(_FIXED_MESSAGE_TEXT, key=len, reverse=True)), re.IGNORECASE)
+# the hints and context CMSSW adds after the message ("Additional Info: [a] ... [b] ..."): the same for every error of a kind
+_ADDITIONAL_INFO_RE = re.compile(r"\bAdditional Info:", re.IGNORECASE)
+# a data server's own reason in a failed open: error '[ERROR] Server responded with an error: [3011] No servers are available to read the file. '
+_SERVER_ERROR_RE = re.compile(r"\berror\s+'\[(?:ERROR|FATAL)\]\s*(?:Server responded with an error:\s*)?(?:\[\d+\]\s*)?([^']+)'", re.IGNORECASE)
+# containers around the type a message is about: edm::Wrapper<std::vector<std::pair<unsigned long,float> > > is about std::pair<unsigned long,float>
+_TYPE_CONTAINERS = ("edm::Wrapper", "std::vector", "std::unique_ptr", "std::shared_ptr", "edm::OwnVector", "edm::SortedCollection")
+
+
+def _is_fixed_text(term: str) -> bool:
+    """Is the term CMSSW's own wording only, with nothing of this error in it ("[a] Attempted to open logical file")?"""
+    left = re.sub(r"\[[a-z]\]", " ", _FIXED_TEXT_RE.sub(" ", term))
+    return not re.search(r"[A-Za-z]{3,}", left)
+
+
+def _template_types(text: str) -> list[str]:
+    """Each whole templated type in the text, brackets matched: `edm::Wrapper<std::vector<std::pair<unsigned long,float> > >`, not `edm::Wrapper`."""
+    types = []
+    for start in re.finditer(r"(?<![\w:])[A-Za-z_]\w*::[\w:]*<", text):  # namespaced, so "x<5 and y>3" is no type
+        depth, end = 0, None
+        for index in range(start.end() - 1, len(text)):
+            depth += {"<": 1, ">": -1}.get(text[index], 0)
+            if depth == 0:
+                end = index + 1
+                break
+        if end and not any(start.start() > a and end <= b for a, b, _ in types):
+            types.append((start.start(), end, text[start.start():end]))
+    return [t for _, _, t in types]
+
+
+def _template_type_terms(text: str) -> list[str]:
+    """The templated type a message is about, without its containers, as GitHub writes it: `std::pair<unsigned long,float>` both as
+    `pair<unsigned long,float>` and `pair<unsigned long, float>` (PR #52735's title). Plain class names are found as names already; a
+    container of a built-in type is kept whole."""
+    terms = []
+    for full in _template_types(text):
+        core = " ".join(full.split())
+        while (outer := re.match(r"([\w:]+)\s*<(.*)>$", core)) and outer.group(1) in _TYPE_CONTAINERS:
+            core = outer.group(2).strip()
+        if "<" not in core:
+            if "::" in core or core[:1].isupper():  # a class: found as a name
+                continue
+            core = " ".join(full.split())  # a built-in type says nothing alone: edm::Wrapper<int> (Issue #49120's title)
+        core = re.sub(r"\bstd::", "", core)
+        compact = re.sub(r"\s*,\s*", ",", re.sub(r">\s+>", ">>", core))
+        for spelling in (compact, compact.replace(",", ", ")):
+            if spelling not in terms:
+                terms.append(spelling)
+    return terms
+
+
+def _server_error_reason(text: str) -> str:
+    """What the data server said, without names of files or hosts: "No servers are available to read the file". Empty when it names one."""
+    found = _SERVER_ERROR_RE.search(text)
+    reason = found.group(1).split(";")[0].strip(" .:,") if found else ""
+    if re.search(r"/|\w\.\w+\.\w", reason) or len(reason.split()) < 3 or _is_fixed_text(reason):
+        return ""
+    return reason
 
 
 def _paste_name_term(name: str) -> str | None:
@@ -10700,8 +10760,12 @@ def _known_exception_categories() -> set[str]:
 
 def _paste_search_terms(paste: str) -> dict:
     """What to look for on GitHub, from the paste's own text: {"exact": message sentence, "wording": the sentence without its run-specific values,
-    "names": specific names, "category": exception category}. Sanitizer reports only have their stack's functions: addresses and library paths say nothing."""
+    "names": specific names, "category": exception category}. Sanitizer reports only have their stack's functions: addresses and library paths say nothing.
+    CMSSW's own wording (server/words/cmssw_fixed_message_text.txt) and the "Additional Info" it adds are in every error of a kind: they give no term,
+    only a data server's reason there does ("No servers are available to read the file")."""
     paste = _strip_paste_ask(paste)
+    own = _ADDITIONAL_INFO_RE.split(paste, maxsplit=1)[0]  # the error without CMSSW's hints after it
+    reason = _server_error_reason(paste[len(own):])
     try:
         parsed = parse_pasted_error(paste)
     except Exception as exc:
@@ -10711,7 +10775,7 @@ def _paste_search_terms(paste: str) -> dict:
     frames = [] if not re.search(r"Sanitizer|==\d+==ERROR", paste) else [f for f in _SANITIZER_FRAME_RE.findall(paste) if "::" in f]
     block = re.search(r"Exception Message:\s*\n?\s*(.+)", paste)
     message = block.group(1).strip() if block else (parsed.get("message") or paste.strip())
-    message = message.splitlines()[0] if message else ""
+    message = _ADDITIONAL_INFO_RE.split(message.splitlines()[0], maxsplit=1)[0].strip() if message else ""
     sentence, wording = "", ""
     headline = _SANITIZER_HEADLINE_RE.search(paste) if frames else None
     headline = re.sub(r"\s+on\s+(?:unknown\s+)?address$", "", headline.group(1).strip()) if headline else ""
@@ -10724,16 +10788,22 @@ def _paste_search_terms(paste: str) -> dict:
             sentence = sentence.rsplit(": ", 1)[1]
         # a module label is a value too: "Module alpakaGlobalProducer has the Alpaka backend set explicitly, ..." is the same message as
         # "Module testProducerSerial has ..." in #43780 and #48743 (found 2026-11-11, item E4: searched with the name, 0 found)
-        chunks = [c.strip(" ,.:;") for c in re.split(r"['\"`][^'\"`]*['\"`]|\S*[\d/:_]\S*|\S+\.\S+|\b(?!cmsRun\b)[a-z][a-z0-9]*[A-Z]\w*", sentence)]
-        chunks = [c for c in chunks if len(c) >= 15 and len(c.split()) >= 3]
+        chunks = [c.strip(" ,.:;") for piece in _FIXED_TEXT_RE.split(sentence)
+                  for c in re.split(r"['\"`][^'\"`]*['\"`]|\S*[\d/:_]\S*|\S+\.\S+|\b(?!cmsRun\b)[a-z][a-z0-9]*[A-Z]\w*", piece)]
+        chunks = [c for c in chunks if len(c) >= 15 and len(re.findall(r"[A-Za-z]{2,}", c)) >= 3]
         wording = max(chunks, key=len, default="")
-        if len(sentence) < 15 or len(sentence) > 170 or len(sentence.split()) < 3:
+        if len(sentence) < 15 or len(sentence) > 170 or len(sentence.split()) < 3 or _is_fixed_text(sentence):
             sentence = ""
-    names: list[str] = []
-    candidates = list(frames[:3]) + list(parsed.get("message_names") or [])
+    # a name inside CMSSW's own wording ('whatever', 'produces', "options") is no name of this error
+    named_text = _FIXED_TEXT_RE.sub(" | ", own)
+    names: list[str] = [reason] if reason else []
+    candidates = list(frames[:3]) + [n for n in parsed.get("message_names") or [] if n in named_text]
     if not frames:
-        whole_message = " ".join(paste[block.start(1):].split()) if block else message
-        candidates += _PASTE_NAME_RE.findall(whole_message[:600]) + _PASTE_NAME_RE.findall(paste[:600])
+        whole_message = _FIXED_TEXT_RE.sub(" | ", " ".join(own[block.start(1):].split()) if block and block.start(1) < len(own) else message)
+        types = _template_type_terms(whole_message)
+        containers = {name for full in _template_types(whole_message) for name in re.findall(r"[\w:]+(?=\s*<)", full)}
+        names += [t for t in types if t not in names]
+        candidates += [n for n in _PASTE_NAME_RE.findall(whole_message[:600]) + _PASTE_NAME_RE.findall(named_text[:600]) if n not in containers]
     candidates += list(parsed.get("context_names") or [])
     # only the paste's own category leaves the names: a second known one ("ExternalFailure: SonicCallFailed: ...") and qualified ones
     # (ThePEG::Exception, BTLReadoutMap::getElectronicsId) are specific and are what GitHub titles quote
@@ -10745,7 +10815,8 @@ def _paste_search_terms(paste: str) -> dict:
         term = _paste_name_term(name)
         if term and term != category and term not in names and term.lower() != sentence.lower():
             names.append(term)
-    return {"exact": sentence, "wording": wording if wording.lower() != sentence.lower() else "", "names": names[:5], "category": category}
+    names = [n for n in names if not _is_fixed_text(n)]
+    return {"exact": sentence, "wording": wording if wording.lower() != sentence.lower() and not _is_fixed_text(wording) else "", "names": names[:5], "category": category}
 
 
 def _exact_hits_item(item: dict, terms: dict) -> bool:
@@ -10795,7 +10866,7 @@ def _github_mentions_report(terms: dict) -> dict | None:
             item["score"] += (2 if row["in_title"] else 0) + (4 if exact and rare else 1 if is_wording or not rare else 3)
             # framework wording with the values taken out ("was not found, could not be opened") is in many unrelated reports; a long one on a few
             # items is this message with other values ("out of the seeding histogram bounds": 12 items, #49795 among them; found 2026-11-10)
-            telling = (rare and not is_wording) or (is_wording and len(term.split()) >= 5 and len(human) <= 15)
+            telling = ((rare and not is_wording) or (is_wording and len(term.split()) >= 5 and len(human) <= 15)) and not _is_fixed_text(term)
             item["strong"] = item["strong"] or telling
             item["names_error"] = item["names_error"] or telling
             item["quotes"] = item["quotes"] or exact
