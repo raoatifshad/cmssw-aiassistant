@@ -77,7 +77,7 @@ class PasteTermsTests(unittest.TestCase):
         terms = _paste_search_terms(ROCM)
         self.assertIn("ROCmTestDeviceAdditionModule", terms["names"])
         self.assertIn("Unable to find plugin", terms["exact"])
-        self.assertEqual(terms["wording"], "Unable to find plugin")
+        self.assertEqual(terms["wording"], "")  # in every PluginNotFound: CMSSW's own wording
         self.assertEqual(terms["category"], "PluginNotFound")
 
     def test_the_question_is_not_part_of_the_error(self):

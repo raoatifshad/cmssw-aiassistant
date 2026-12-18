@@ -1,0 +1,29 @@
+# Text CMSSW writes into every exception of a kind, whatever went wrong: never a GitHub search term or a name, so a PR or Issue
+# that only quotes it is no report of this error. One "source file: text" per line; the text as in a pasted error, on one line.
+# tests/test_paste_search_terms.py checks each text against that file when a CMSSW checkout is given (CMSSW_SRC).
+FWCore/Reflection/src/DictionaryTools.cc: No data dictionary found for the following classes
+FWCore/Reflection/src/DictionaryTools.cc: Most likely each dictionary was never generated, but it may be that it was generated in the wrong package
+FWCore/Reflection/src/DictionaryTools.cc: Please add (or move) the specification '<class name="whatever"/>' to the appropriate classes_def.xml file along with any other information needed there
+FWCore/Reflection/src/DictionaryTools.cc: For example, if this class has any transient members, you need to specify them in classes_def.xml
+FWCore/Reflection/src/DictionaryTools.cc: Also include the class header in classes.h
+FWCore/Reflection/src/DictionaryTools.cc: A type listed above might or might not be the same as a type declared by a producer module with the function 'produces'
+FWCore/Reflection/src/DictionaryTools.cc: Instead it might be the type of a data member, base class, wrapped type, or other object needed by a produced type
+FWCore/Reflection/src/DictionaryTools.cc: Below is some additional information which lists the types declared to be produced by a producer module that are associated with the types whose dictionaries were not found
+FWCore/Framework/src/Principal.cc: Found zero products matching all criteria
+FWCore/Framework/src/Principal.cc: Looking for a container with elements of type
+FWCore/Framework/src/Principal.cc: Looking for type
+FWCore/Framework/src/Principal.cc: Looking for module label
+FWCore/Framework/src/Principal.cc: Looking for productInstanceName
+FWCore/Framework/src/Principal.cc: Looking for process
+FWCore/Framework/src/Path.cc: If you wish to continue processing events after a
+FWCore/Framework/src/Path.cc: add "TryToContinue = cms.untracked.vstring('ProductNotFound')" to the "options" PSet in the configuration
+FWCore/PluginManager/src/PluginManager.cc: Unable to find plugin
+FWCore/PluginManager/src/PluginManager.cc: Please check spelling of name
+IOPool/Input/src/RootInputFileSequence.cc: Attempted to open logical file
+IOPool/Input/src/RootInputFileSequence.cc: Failed to open the file with physical name
+IOPool/Input/src/RootInputFileSequence.cc: Will attempt fallback
+FWStorage/StorageFactory/src/StorageFactory.cc: Failed to open the file
+FWStorage/XrdAdaptor/src/XrdRequestManager.cc: No additional data servers were found
+FWStorage/XrdAdaptor/src/XrdRequestManager.cc: Last URL tried
+FWStorage/XrdAdaptor/src/XrdRequestManager.cc: Problematic data server
+DQMServices/FwkIO/plugins/DQMRootSource.cc: was not found, could not be opened, or is corrupted
