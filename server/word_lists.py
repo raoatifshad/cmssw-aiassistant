@@ -17,12 +17,17 @@ def words(name: str) -> frozenset[str]:
     return frozenset(word for line in _lines(name) for word in line.split())
 
 
-def pairs(name: str) -> dict[str, str]:
-    """'key: value' lines, in file order."""
-    out = {}
+def pair_list(name: str) -> list[tuple[str, str]]:
+    """'key: value' lines, in file order; a key may repeat."""
+    out = []
     for line in _lines(name):
         key, sep, value = line.partition(":")
         if not sep:
             raise ValueError(f"server/words/{name}.txt: no ':' in {line!r}")
-        out[key.strip()] = value.strip()
+        out.append((key.strip(), value.strip()))
     return out
+
+
+def pairs(name: str) -> dict[str, str]:
+    """'key: value' lines, in file order."""
+    return dict(pair_list(name))
