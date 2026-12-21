@@ -25,7 +25,7 @@ _TAG_RE = re.compile(r"^CMSSW_\d+_\d+_([A-Za-z][A-Za-z0-9]{1,19})_X_\d{4}-\d\d-\
 _NAME_RE = re.compile(r"[A-Za-z][A-Za-z0-9]{1,19}")
 
 _lock = threading.Lock()
-_cache: dict = {"names": _START, "at": None}
+_cache: dict = {"names": _START, "at": None, "newest": {}}
 _pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="flavours")
 
 
@@ -34,7 +34,13 @@ def _read() -> set[str]:
     driver = get_driver()
     try:
         with driver.session() as session:
-            found = {m.group(1) for row in session.run("MATCH (ib:IB) RETURN DISTINCT ib.tag AS tag") if (m := _TAG_RE.match(row["tag"] or ""))}
+            tags = [row["tag"] for row in session.run("MATCH (ib:IB) RETURN DISTINCT ib.tag AS tag")]
+            newest: dict[str, str] = {}
+            for tag in tags:
+                if m := _TAG_RE.match(tag or ""):
+                    newest[m.group(1)] = max(newest.get(m.group(1), ""), tag.rsplit("_X_", 1)[1][:10])
+            _cache["newest"] = newest
+            found = set(newest)
             found |= {row["flavour"] for row in session.run(
                 "MATCH (q:IBQueue) WHERE q.flavour IS NOT NULL AND NOT coalesce(q.disabled, false) RETURN DISTINCT q.flavour AS flavour")
                 if _NAME_RE.fullmatch(row["flavour"] or "")}
@@ -78,6 +84,12 @@ def names() -> tuple[str, ...]:
     with _lock:
         _cache["names"] = _START + tuple(new)
         return _cache["names"]
+
+
+def newest_build_day(name: str) -> str | None:
+    """YYYY-MM-DD of the flavour's newest imported build, as of the last read of the names."""
+    names()
+    return _cache["newest"].get(name)
 
 
 def _new_and_word_like(name: str) -> bool:
@@ -134,4 +146,4 @@ def pattern(among=None) -> str:
 
 def _reset() -> None:
     with _lock:
-        _cache.update(names=_START, at=None)
+        _cache.update(names=_START, at=None, newest={})
