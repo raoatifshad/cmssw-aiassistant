@@ -58,7 +58,7 @@ from server import test_log_ingest  # noqa: E402
 from graph.analytics import _github_data_reach, default_ib, neighbour_build, newest_complete_primary, partial_builds, pr_files, pr_origin, relval_counts  # noqa: E402
 from graph.github_reader import read_github_item, read_pr_changes  # noqa: E402
 from graph.tools import _run_query  # noqa: E402
-from server import answer_stats, build_answers, build_form, cant_answer, cause_pipeline, flavours, github_ask, investigation, item_form, model_breaker, question_answers, question_form, word_lists  # noqa: E402
+from server import answer_stats, build_answers, build_form, build_names, cant_answer, cause_pipeline, flavours, github_ask, investigation, item_form, model_breaker, question_answers, question_form, word_lists  # noqa: E402
 # the investigation skips DEFAULT_MODEL for a while after it failed several times in a row
 _investigation_breaker = model_breaker.Breaker("AI investigation")
 # DEFAULT_MODEL's first investigation step slower than this: REVIEW_MODEL does the rest of that investigation
@@ -22883,6 +22883,10 @@ def _log_silent_form(req: ChatRequest, response: "ChatResponse") -> None:
         print(f"WARNING: silent form not logged: {exc}")
 
 
+def _ask_build_name(system: str, user: str) -> dict | None:
+    return question_form._ask(_llm_client, REVIEW_MODEL, system, user, timeout=4.0)
+
+
 def _chat_within_limit(req: ChatRequest) -> "ChatResponse":
     """Never a bare HTTP 500 in the chat window: an unexpected error in one handler is logged
     and answered with a short message (found 2026-10-16: a closed DB session in one search
@@ -22901,6 +22905,11 @@ def _chat_within_limit(req: ChatRequest) -> "ChatResponse":
             if step.get("chosen"):
                 _session_pastes[req.session_id] = step["chosen"]
                 req = req.model_copy(update={"question": step["question"]})
+        # a flavour written another way ("c++23", "rocm 10") is read as its name before any rule reads the question
+        named = build_names.read(req.question, _ask_build_name if _llm_client is not None else None)
+        build_note = build_names.note(named)
+        if named.question != req.question:
+            req = req.model_copy(update={"question": named.question})
         # the Q/A row explained from the QA logs: before the forms and the failure overview, which read "QA failures" as any failure
         response = _qa_logs_response(req, qa_before)
         if response is None and QUESTION_FORM == "on":
@@ -22917,6 +22926,8 @@ def _chat_within_limit(req: ChatRequest) -> "ChatResponse":
             response = _without_dead_end(response)
         if getattr(response, "session_id", None):
             _used_now(response.session_id)
+        if build_note and isinstance(response, ChatResponse):
+            response = response.model_copy(update={"answer": f"{build_note}\n\n{response.answer}"})
         print(f"answer stats: {getattr(response, 'route', '?')}, {time.monotonic() - started:.1f} s, {answer_stats.summary(stats)}")
         return _with_suggestions(response)
     except Exception:

@@ -21,3 +21,4 @@ CXXMODULE: C++-modules build
 EVTGEN3: EvtGen 3 variant
 TF: TensorFlow variant
 ROCK: AMD ROCm (TheRock) variant
+ROCM10: AMD ROCm 10 GPU variant
