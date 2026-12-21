@@ -77,6 +77,46 @@ class PruneTests(unittest.TestCase):
                      "UserFeedback", "AlertRule", "(n:ImportState", "GitHubComment"):
             self.assertNotIn(kept, deleted)
 
+    def test_chats_have_their_own_age(self):
+        session = _Session({"(n:ChatTurn)": 7, "(n:LogProblem)": 2})
+        counts = prune_old_data.prune(_driver(session), 90, apply=False, chat_days=15, now=NOW)
+        self.assertEqual(counts["chat turns"], 7)
+        chat = next(params for query, params in session.queries if "(n:ChatTurn)" in query)
+        build = next(params for query, params in session.queries if "(n:LogProblem)" in query)
+        self.assertEqual(chat["cutoff_iso"], "2026-09-30T12:00:00")
+        self.assertEqual(build["cutoff"], "2026-07-17-1200")
+
+    def test_keep_warnings_never_touches_clang_warnings(self):
+        session = _Session({"(n:": 1})
+        counts = prune_old_data.prune(_driver(session), 90, apply=True, keep_warnings=True, now=NOW)
+        self.assertNotIn("clang warnings", counts)
+        self.assertFalse(any("Warning" in query for query, _ in session.queries))
+
+    def test_plan_decisions_without_a_session_go_with_the_chats(self):
+        session = _Session({"NOT ()-[:HAS_PLAN_DECISION]": 306})
+        counts = prune_old_data.prune(_driver(session), 90, apply=False, chat_days=15, now=NOW)
+        self.assertEqual(counts["plan decisions without a session"], 306)
+
+    def test_size_cap_drops_the_oldest_sessions_until_the_rest_fit(self):
+        sizes = [("old", 400), ("mid", 300), ("new", 500)]
+        self.assertEqual(prune_old_data.oldest_over_cap(sizes, 2000), [])
+        self.assertEqual(prune_old_data.oldest_over_cap(sizes, 1000), ["old"])
+        self.assertEqual(prune_old_data.oldest_over_cap(sizes, 700), ["old", "mid"])
+        self.assertEqual(prune_old_data.oldest_over_cap(sizes, 0), ["old", "mid", "new"])
+
+    def test_size_cap_deletes_those_sessions_by_id(self):
+        class Capped(_Session):
+            def run(self, query, **params):
+                if "AS size" in query:
+                    self.queries.append((query, params))
+                    return [{"id": "a", "size": 3_000_000}, {"id": "b", "size": 1_000_000}]
+                return super().run(query, **params)
+        session = Capped({"$ids": 1})
+        prune_old_data.prune(_driver(session), 90, apply=True, chat_days=15, chat_max_mb=2, now=NOW)
+        deletes = [params for query, params in session.queries if "DETACH DELETE" in query and "$ids" in query]
+        self.assertEqual(len(deletes), 4)
+        self.assertEqual(deletes[0]["ids"], ["a"])
+
     def test_shared_es_export_state_is_never_marked_pruned(self):
         session = _Session({"(n:RelValException)": 5})
         prune_old_data.prune(_driver(session), 90, apply=True, now=NOW)

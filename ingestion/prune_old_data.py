@@ -13,9 +13,14 @@ it was imported. Deleted, for builds older than the cutoff:
     files and build_graph.py --reconcile already drops them once a file is gone, so
     normally there are none this old; kept here so retention still holds if
     --reconcile is not run.
-  - with --chat: chat sessions idle since before the cutoff (turns, plan decisions,
-    pending clarifications) and RouterShadowLog rows. Off by default: it is
-    conversation history, not build data.
+  - with --chat (same age as builds) or --chat-days N (its own age): chat sessions idle
+    since before that cutoff (turns, plan decisions, pending clarifications), plan
+    decisions left without a session, RouterShadowLog and QuestionFormLog rows. Off by
+    default: it is conversation history, not build data.
+  - with --chat-max-mb N: then, while the chats left hold more text than that, whole
+    sessions, oldest first.
+  - with --keep-warnings: no clang warnings (when their import has stopped, a prune by
+    age would delete every one).
 Kept, whatever their age:
   - IB nodes (small; build_graph.py recreates them from the release status JSONs anyway)
   - ProblemFirstSeen: what makes a test-log problem "new, first time ever"; deleting it
@@ -86,7 +91,36 @@ CHAT_TARGETS = [
     ("chat sessions", "ChatSession", "MATCH (n:ChatSession) WHERE toString(n.updated_at) < $cutoff_iso"),
     ("router shadow logs", "RouterShadowLog", "MATCH (n:RouterShadowLog) WHERE toString(n.created_at) < $cutoff_iso"),
     ("question form logs", "QuestionFormLog", "MATCH (n:QuestionFormLog) WHERE toString(n.created_at) < $cutoff_iso"),
+    ("plan decisions without a session", "ChatPlanDecision",
+     "MATCH (n:ChatPlanDecision) WHERE NOT ()-[:HAS_PLAN_DECISION]->(n) AND toString(n.created_at) < $cutoff_iso"),
 ]
+
+# text of each chat session still kept, oldest first, for the size cap
+_SESSION_TEXT = (
+    "MATCH (s:ChatSession) WHERE toString(s.updated_at) >= $cutoff_iso "
+    "OPTIONAL MATCH (s)-[:HAS_TURN]->(t:ChatTurn) "
+    "WITH s, sum(size(coalesce(t.content, '')) + size(coalesce(t.citations_json, ''))) AS turn_text "
+    "OPTIONAL MATCH (s)-[:HAS_PLAN_DECISION]->(d:ChatPlanDecision) "
+    "WITH s, turn_text, sum(size(coalesce(d.question, ''))) AS decision_text "
+    "RETURN s.session_id AS id, turn_text + decision_text AS size ORDER BY toString(s.updated_at)")
+_CAPPED = "MATCH (s:ChatSession) WHERE s.session_id IN $ids "
+CAP_TARGETS = [
+    ("chat turns over the size cap", _CAPPED + "MATCH (s)-[:HAS_TURN]->(n:ChatTurn)"),
+    ("plan decisions over the size cap", _CAPPED + "MATCH (s)-[:HAS_PLAN_DECISION]->(n:ChatPlanDecision)"),
+    ("clarifications over the size cap", _CAPPED + "MATCH (s)-[:HAS_PENDING_PLAN]->(n:ChatPendingPlan)"),
+    ("chat sessions over the size cap", "MATCH (n:ChatSession) WHERE n.session_id IN $ids"),
+]
+
+
+def oldest_over_cap(sizes: list[tuple[str, int]], max_bytes: int) -> list[str]:
+    """The oldest sessions to drop so the rest hold at most max_bytes; `sizes` oldest first."""
+    excess, ids = sum(size for _, size in sizes) - max_bytes, []
+    for session_id, size in sizes:
+        if excess <= 0:
+            break
+        ids.append(session_id)
+        excess -= size
+    return ids
 
 
 def cutoffs(days: int, now: datetime | None = None) -> tuple[str, str]:
@@ -96,18 +130,26 @@ def cutoffs(days: int, now: datetime | None = None) -> tuple[str, str]:
 
 
 def prune(driver, days: int, apply: bool, chat: bool = False, batch: int = BATCH,
-          now: datetime | None = None) -> dict[str, int]:
-    """Count (and with apply=True delete) everything older than `days`; returns
-    {target name: node count}. Sources are marked pruned before their nodes are
-    deleted, so an import running meanwhile, or after an interrupted prune, can't
+          now: datetime | None = None, chat_days: int | None = None, chat_max_mb: float | None = None,
+          keep_warnings: bool = False) -> dict[str, int]:
+    """Count (and with apply=True delete) everything older than `days` (chats: `chat_days`,
+    else `days`); returns {target name: node count}. Sources are marked pruned before their
+    nodes are deleted, so an import running meanwhile, or after an interrupted prune, can't
     bring them back; rerunning finishes an interrupted prune."""
-    cutoff, cutoff_iso = cutoffs(days, now)
-    params = {"cutoff": cutoff, "cutoff_iso": cutoff_iso}
-    targets = [(name, label, match, source) for name, label, match, source in BUILD_TARGETS]
+    cutoff, _ = cutoffs(days, now)
+    chat_cutoff_iso = cutoffs(chat_days or days, now)[1]
+    chat = chat or chat_days is not None or chat_max_mb is not None
+    params = {"cutoff": cutoff, "cutoff_iso": chat_cutoff_iso}
+    targets = [(name, label, match, source) for name, label, match, source in BUILD_TARGETS
+               if not (keep_warnings and label == "Warning")]
     if chat:
         targets += [(name, label, match, None) for name, label, match in CHAT_TARGETS]
     counts: dict[str, int] = {}
     with driver.session() as session:
+        if chat_max_mb is not None:
+            sizes = [(r["id"], r["size"]) for r in session.run(_SESSION_TEXT, **params)]
+            params["ids"] = oldest_over_cap(sizes, int(chat_max_mb * 1e6))
+            targets += [(name, "Chat", match, None) for name, match in CAP_TARGETS]
         for name, label, match, source in targets:
             counts[name] = session.run(f"{match} RETURN count(DISTINCT n) AS n", **params).single()["n"]
             if not apply or not counts[name]:
@@ -139,22 +181,29 @@ def main() -> None:
     parser.add_argument("--apply", action="store_true", help="really delete; without it, only report counts")
     parser.add_argument("--chat", action="store_true",
                         help="also delete chat sessions idle since before the cutoff, and router shadow logs")
+    parser.add_argument("--chat-days", type=int, help="delete chats idle for this many days (implies --chat)")
+    parser.add_argument("--chat-max-mb", type=float,
+                        help="then delete the oldest chat sessions while the rest hold more text than this")
+    parser.add_argument("--keep-warnings", action="store_true", help="never delete clang warnings")
     parser.add_argument("--batch", type=int, default=BATCH, help="nodes deleted per transaction")
     args = parser.parse_args()
-    if args.days < 1:
-        parser.error("--days must be at least 1")
+    if args.days < 1 or (args.chat_days is not None and args.chat_days < 1):
+        parser.error("--days and --chat-days must be at least 1")
+    chat = args.chat or args.chat_days is not None or args.chat_max_mb is not None
 
-    cutoff, cutoff_iso = cutoffs(args.days)
+    cutoff, _ = cutoffs(args.days)
+    cutoff_iso = cutoffs(args.chat_days or args.days)[1]
     driver = get_driver()
     try:
-        counts = prune(driver, args.days, args.apply, args.chat, args.batch)
+        counts = prune(driver, args.days, args.apply, args.chat, args.batch, chat_days=args.chat_days,
+                       chat_max_mb=args.chat_max_mb, keep_warnings=args.keep_warnings)
     finally:
         driver.close()
     verb = "Deleted" if args.apply else "Would delete (dry run, pass --apply to delete)"
-    print(f"{verb}, builds before {cutoff}" + (f" / chat idle since before {cutoff_iso}" if args.chat else "") + ":")
+    print(f"{verb}, builds before {cutoff}" + (f" / chat idle since before {cutoff_iso}" if chat else "") + ":")
     for name, count in counts.items():
-        print(f"  {name:24s} {count:>9,}")
-    print(f"  {'total':24s} {sum(counts.values()):>9,}")
+        print(f"  {name:34s} {count:>9,}")
+    print(f"  {'total':34s} {sum(counts.values()):>9,}")
 
 
 if __name__ == "__main__":

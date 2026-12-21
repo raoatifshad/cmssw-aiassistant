@@ -352,6 +352,32 @@ class CommandsTests(unittest.TestCase):
         self.assertNotIn("commands", worker.REFRESH_STEPS)
 
 
+class PruneTests(unittest.TestCase):
+    OUT = "Would delete ...:\n  chat turns     194,812\n  total          332,931\n"
+
+    def test_a_dry_run_unless_apply_is_set(self):
+        with patch.dict(os.environ, {"WORKER_PRUNE_APPLY": ""}), patch.object(worker, "run", return_value=self.OUT) as run:
+            self.assertEqual(worker.REFRESH_JOBS["prune"](), "dry run: would delete 332,931 nodes")
+        cmd = run.call_args.args[0][1:]
+        self.assertNotIn("--apply", cmd)
+        self.assertEqual(cmd, ["ingestion/prune_old_data.py", "--keep-warnings", "--days", "90", "--chat-days", "15",
+                               "--chat-max-mb", "2000"])
+
+    def test_apply_deletes(self):
+        with patch.dict(os.environ, {"WORKER_PRUNE_APPLY": "1", "WORKER_PRUNE_CHAT_DAYS": "30"}), \
+                patch.object(worker, "run", return_value=self.OUT) as run:
+            self.assertEqual(worker.REFRESH_JOBS["prune"](), "deleted 332,931 nodes")
+        cmd = run.call_args.args[0]
+        self.assertEqual(cmd[-1], "--apply")
+        self.assertEqual(cmd[cmd.index("--chat-days") + 1], "30")
+
+    def test_due_once_a_day_at_two_when_listed(self):
+        with patch.multiple(worker, REFRESH_STEPS=["prune"], PRUNE_AT=[(2, 0)], TESTLOGS_EVERY=dt.timedelta(days=9)):
+            state = {"prune": {"tried_at": "2026-12-09T02:00:04"}, "testlogs": {"tried_at": "2026-12-09T11:50:00"}}
+            self.assertEqual(worker.due_jobs(state, AT("2026-12-10T01:59:00")), [])
+            self.assertEqual(worker.due_jobs(state, AT("2026-12-10T02:00:00")), ["prune"])
+
+
 class RunTests(unittest.TestCase):
     def test_a_failure_says_the_last_output_line(self):
         with self.assertRaisesRegex(worker.StepFailed, "exit 1: .* -- the reason"):
