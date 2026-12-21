@@ -15,6 +15,9 @@
                                ingest_github_patches.py (never --reconcile), then
                                check_github_import.py: every item must be in the graph
   00:30 and 12:30   commands   repeated workflow command rows deleted (compact_workflow_commands.py)
+  02:00             prune      prune_old_data.py: builds older than 90 days (clang warnings kept), chats
+                               idle 15 days, then oldest chats over 2000 MB of text; a dry run that
+                               only counts unless WORKER_PRUNE_APPLY=1
   at start          warmup     reads the RelVals, unit tests and test-log problems once, so
                                the first wide question after a restart is not read from disk
 
@@ -33,7 +36,8 @@ Everything it keeps is under /data (DATA_DIR on the host):
   /data/worker/logs/<date>.log
 Environment: WORKER_STEPS ("cmsrepo exceptions docs"), WORKER_REFRESH_AT ("00:30,12:30"),
 WORKER_CMSREPO_AT (cmsrepo only; default every hour at :30), WORKER_GITHUB_AT (github only; 04:00),
-WORKER_TESTLOGS_EVERY_MIN (5),
+WORKER_TESTLOGS_EVERY_MIN (5), WORKER_PRUNE_AT (prune only; 02:00), WORKER_PRUNE_APPLY (0),
+WORKER_PRUNE_BUILD_DAYS (90), WORKER_PRUNE_CHAT_DAYS (15), WORKER_PRUNE_CHAT_MAX_MB (2000),
 RECEIVED_KEEP_DAYS (7: imported batches are kept that long; 0 = deleted at once),
 TZ (Europe/Zurich). `worker.py --once <job>` runs one job now.
 """
@@ -73,6 +77,7 @@ def _times(text: str) -> list[tuple[int, int]]:
 REFRESH_AT = _times(os.environ.get("WORKER_REFRESH_AT") or "00:30,12:30")
 CMSREPO_AT = _times(os.environ.get("WORKER_CMSREPO_AT") or ",".join(f"{h:02d}:30" for h in range(24)))
 GITHUB_AT = _times(os.environ.get("WORKER_GITHUB_AT") or "04:00")
+PRUNE_AT = _times(os.environ.get("WORKER_PRUNE_AT") or "02:00")
 TESTLOGS_EVERY = dt.timedelta(minutes=int(os.environ.get("WORKER_TESTLOGS_EVERY_MIN", "5")))
 REJECTED_KEEP_DAYS = 30
 RECEIVED_KEEP_DAYS = float(os.environ.get("RECEIVED_KEEP_DAYS") or 7)
@@ -324,6 +329,17 @@ def job_commands() -> str:
     return out[-1] if out else "done"
 
 
+def job_prune() -> str:
+    cmd = [PY, "ingestion/prune_old_data.py", "--keep-warnings",
+           "--days", os.environ.get("WORKER_PRUNE_BUILD_DAYS") or "90",
+           "--chat-days", os.environ.get("WORKER_PRUNE_CHAT_DAYS") or "15",
+           "--chat-max-mb", os.environ.get("WORKER_PRUNE_CHAT_MAX_MB") or "2000"]
+    apply = os.environ.get("WORKER_PRUNE_APPLY") == "1"
+    out = run(cmd + ["--apply"] if apply else cmd, 3 * 3600).strip().splitlines()
+    total = out[-1].split()[-1] if out else "?"
+    return f"deleted {total} nodes" if apply else f"dry run: would delete {total} nodes"
+
+
 def job_warmup() -> str:
     # after the nightly backup restart the cache is cold: a full read takes over 30 min
     run([PY, "ingestion/warm_page_cache.py"], timeout_s=90 * 60)
@@ -331,7 +347,8 @@ def job_warmup() -> str:
 
 
 # warmup is not a refresh step: main() runs it once at start, `--once warmup` by hand
-REFRESH_JOBS = {"cmsrepo": job_cmsrepo, "exceptions": job_exceptions, "docs": job_docs, "commands": job_commands, "warmup": job_warmup}
+REFRESH_JOBS = {"cmsrepo": job_cmsrepo, "exceptions": job_exceptions, "docs": job_docs, "commands": job_commands, "prune": job_prune,
+                "warmup": job_warmup}
 
 
 # ---------------------------------------------------------------- schedule
@@ -346,7 +363,7 @@ def last_refresh_slot(now: dt.datetime, at: list[tuple[int, int]] | None = None)
 def due_jobs(state: dict, now: dt.datetime) -> list[str]:
     due = []
     for name in REFRESH_STEPS:
-        at = {"cmsrepo": CMSREPO_AT, "github": GITHUB_AT}.get(name, REFRESH_AT)
+        at = {"cmsrepo": CMSREPO_AT, "github": GITHUB_AT, "prune": PRUNE_AT}.get(name, REFRESH_AT)
         slot = last_refresh_slot(now, at).isoformat()
         if state.get(name, {}).get("tried_at", "") < slot:   # missed or not yet run for this slot
             due.append(name)
