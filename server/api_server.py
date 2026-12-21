@@ -10885,7 +10885,8 @@ _AI_CHECKED_ITEMS = 16
 # Both models read the matches at the same time; the answer waits for REVIEW_MODEL and then at most this long for DEFAULT_MODEL. Measured 2026-11-17 on
 # 7 real batches of 8: gpt-oss-20b 5-15 s every time, glm-5.3-flash 45-110 s (and 502s), so with GLM first and a 20 s limit the check was dropped in
 # 5 of 7 and the answer waited ~20 s for nothing. Each call keeps its own 20 s limit (judge_github_matches); a late one finishes unread in the background.
-_AI_CHECK_GRACE_S = 3.0
+# glm-5.3-flash later took 2-20 s: with 3 s it was nearly always late, so the same paste said "Possibly" first and "Looks reported" when asked again.
+_AI_CHECK_GRACE_S = 15.0
 _AI_CHECK_DEADLINE_S = 25.0
 
 
